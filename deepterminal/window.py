@@ -189,6 +189,15 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("statusLabel")
         self.statusBar().addWidget(self.status_label)
         self.statusBar().setSizeGripEnabled(False)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(2400)
+        self._status_timer.timeout.connect(self._update_status)
+
+    def _show_status(self, message: str) -> None:
+        """Show a short-lived hint such as “Copied 120 lines”."""
+        self.status_label.setText(message)
+        self._status_timer.start()
 
     def _build_new_menu(self) -> QMenu:
         menu = QMenu(self)
@@ -330,6 +339,11 @@ class MainWindow(QMainWindow):
         view.restart_requested.connect(lambda widget=view: widget.restart())
         view.find_requested.connect(self.open_find)
         view.size_changed.connect(self._update_status)
+        view.copied.connect(
+            lambda lines: self._show_status(
+                f"Copied {lines} line{'s' if lines != 1 else ''} to clipboard"
+            )
+        )
         view.installEventFilter(self)
         self._hot_views.add(view)
         self._view_pane[view] = target
@@ -746,7 +760,8 @@ class MainWindow(QMainWindow):
             f"Python {platform.python_version()} · Qt {QT_VERSION_STR} · PyQt {PYQT_VERSION_STR} · pyte {pyte_version}<br>"
             f"Kernel {platform.release()} · {sessions} session(s)<br><br>"
             "Shortcuts: Ctrl+Shift+T new tab, Ctrl+W close, Ctrl+Tab switch, "
-            "Ctrl+Shift+C/V copy/paste, Ctrl+= / Ctrl+- / Ctrl+0 zoom, "
+            "Ctrl+Shift+C/V copy/paste, Ctrl+Shift+A copy all output, "
+            "Ctrl+= / Ctrl+- / Ctrl+0 zoom, "
             "Ctrl+Shift+E / Ctrl+Shift+O split view left-right / top-bottom, "
             "F11 immersive fullscreen, Shift+F11 plain fullscreen.<br>"
             "Tips: middle-click a tab to close it, double-click to rename it, "

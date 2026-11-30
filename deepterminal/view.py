@@ -46,6 +46,8 @@ WHEEL_LINES = 3
 CORNER_RADIUS = 10.0
 AUTO_FONT_SETTLE_MS = 120
 PROMPT_INJECT_DELAY_MS = 50
+AUTOSCROLL_MS = 40
+AUTOSCROLL_MAX_STEP = 6
 
 _CTRL = Qt.KeyboardModifier.ControlModifier
 _SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -177,6 +179,8 @@ class TerminalView(QWidget):
     restart_requested = pyqtSignal()
     size_changed = pyqtSignal()
     find_requested = pyqtSignal()
+    #: Emitted with the number of lines after a whole-output copy.
+    copied = pyqtSignal(int)
 
     def __init__(self, config: Config, profile: ShellProfile, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -202,6 +206,13 @@ class TerminalView(QWidget):
         self._search_matches: list[tuple[int, int, int]] = []
         self._search_index = -1
         self._shell_ready = False
+
+        # Drag-selection auto-scroll: while the left button is held and the
+        # pointer is dragged past the top or bottom edge, keep scrolling the
+        # viewport (and extending the selection) a few lines at a time.
+        self._drag_point: QPointF | None = None
+        self._autoscroll_dir = 0  # +1 towards older lines, -1 towards newer
+        self._autoscroll_speed = 1
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
@@ -232,6 +243,10 @@ class TerminalView(QWidget):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(AUTO_FONT_SETTLE_MS)
         self._resize_timer.timeout.connect(self._resize_grid)
+
+        self._autoscroll_timer = QTimer(self)
+        self._autoscroll_timer.setInterval(AUTOSCROLL_MS)
+        self._autoscroll_timer.timeout.connect(self._autoscroll_step)
 
         # 字体自适应：参考窗口尺寸 + 参考字号，随窗口面积缩放
         self._auto_ref: tuple[int, int] | None = None
@@ -334,6 +349,8 @@ class TerminalView(QWidget):
         self._scroll_offset = 0
         self._seen_scroll = 0
         self._selection = None
+        self._sel_anchor = None
+        self._stop_autoscroll()
         self._last_title = ""
         self._exited = False
         self._codeout_tail = b""
@@ -350,6 +367,7 @@ class TerminalView(QWidget):
         self._repaint_timer.stop()
         self._search_refresh_timer.stop()
         self._resize_timer.stop()
+        self._stop_autoscroll()
         startup_timer = getattr(self, "_startup_timer", None)
         if startup_timer is not None:
             startup_timer.stop()
@@ -380,6 +398,9 @@ class TerminalView(QWidget):
         scroll_delta = self.emulator.scroll_count - self._seen_scroll
         if scroll_delta > 0:
             self._seen_scroll = self.emulator.scroll_count
+            # The same content now sits `scroll_delta` lines higher, i.e. its
+            # frame-buffer index grew. Keep any selection on that content.
+            self._shift_selection(scroll_delta)
             if self._scroll_offset > 0:
                 self._scroll_offset += scroll_delta
         self._sync_scrollbar()
@@ -854,6 +875,9 @@ class TerminalView(QWidget):
         if ctrl and shift and key == Qt.Key.Key_C:
             self.copy_selection()
             return
+        if ctrl and shift and key == Qt.Key.Key_A:
+            self.copy_all_output()
+            return
         if ctrl and shift and key == Qt.Key.Key_V:
             self.paste_clipboard()
             return
@@ -942,6 +966,16 @@ class TerminalView(QWidget):
             return None
         return self._selection
 
+    def _shift_selection(self, delta: int) -> None:
+        """Keep a selection on its content when output scrolls the screen."""
+        if delta == 0:
+            return
+        if self._selection is not None:
+            top_fb, top_column, bottom_fb, bottom_column = self._selection
+            self._selection = (top_fb + delta, top_column, bottom_fb + delta, bottom_column)
+        if self._sel_anchor is not None:
+            self._sel_anchor = (self._sel_anchor[0] + delta, self._sel_anchor[1])
+
     def _line_text(self, fb: int, history) -> str:
         line = self._line_at(fb, history)
         if line is None:
@@ -971,6 +1005,33 @@ class TerminalView(QWidget):
         if text != "":
             QGuiApplication.clipboard().setText(text)
 
+    def all_text(self) -> str:
+        """The complete buffer: scrollback plus the visible screen."""
+        if self.emulator.alt_screen:
+            rows = [self.emulator.text_of_row(row) for row in range(self.emulator.lines)]
+        else:
+            rows = [text for _fb, text in self._iter_document_lines()]
+        rows = [row.rstrip() for row in rows]
+        # Drop the blank rows a terminal keeps around its content (below the
+        # cursor and at the very start of the scrollback), so the copied text
+        # starts and ends at the real output.
+        while rows and rows[-1] == "":
+            rows.pop()
+        start = 0
+        while start < len(rows) and rows[start] == "":
+            start += 1
+        return "\n".join(rows[start:])
+
+    def copy_all_output(self) -> int:
+        """Copy scrollback + screen to the clipboard; return the line count."""
+        text = self.all_text()
+        if text == "":
+            return 0
+        QGuiApplication.clipboard().setText(text)
+        lines = text.count("\n") + 1
+        self.copied.emit(lines)
+        return lines
+
     def select_all(self) -> None:
         total = self._total_lines()
         self._selection = (total - 1, 0, 0, self.emulator.columns - 1)
@@ -998,15 +1059,82 @@ class TerminalView(QWidget):
         self._write_input(data)
 
     # -- mouse -----------------------------------------------------------
-    def _cell_at(self, point: QPoint) -> tuple[int, int] | None:
-        if point.x() < PAD_X or point.y() < PAD_Y:
-            return None
+    def _cell_at_clamped(self, point: QPoint | QPointF) -> tuple[int, int]:
+        """Map a point to a cell, clamping points outside the text area.
+
+        Used while dragging a selection: the pointer may sit above/below the
+        grid (and outside the widget), but the selection endpoint should still
+        land on the nearest visible row/column.
+        """
         column = int((point.x() - PAD_X) // self._cell_w)
         view_row = int((point.y() - PAD_Y) // self._cell_h)
         column = max(0, min(self.emulator.columns - 1, column))
         view_row = max(0, min(self.emulator.lines - 1, view_row))
         fb = self._scroll_offset + self.emulator.lines - 1 - view_row
         return fb, column
+
+    def _cell_at(self, point: QPoint) -> tuple[int, int] | None:
+        if point.x() < PAD_X or point.y() < PAD_Y:
+            return None
+        return self._cell_at_clamped(point)
+
+    def _update_selection_for_point(self, point: QPoint | QPointF) -> None:
+        """Extend the selection to the cell under a (possibly outside) point."""
+        if self._sel_anchor is None:
+            return
+        cell = self._cell_at_clamped(point)
+        anchor = self._sel_anchor
+        if cell[0] > anchor[0] or (cell[0] == anchor[0] and cell[1] >= anchor[1]):
+            self._selection = (cell[0], cell[1], anchor[0], anchor[1])
+        else:
+            self._selection = (anchor[0], anchor[1], cell[0], cell[1])
+        self.update()
+
+    def _update_autoscroll(self, point: QPointF) -> None:
+        """Start/stop drag auto-scroll depending on where the pointer is."""
+        # The text grid usually ends a few pixels above the widget edge (the
+        # row count is rounded down), so treat that blank strip as “outside”.
+        bottom = min(self.height() - PAD_Y, PAD_Y + self.emulator.lines * self._cell_h)
+        direction = 0
+        overshoot = 0.0
+        if point.y() < PAD_Y:
+            direction = 1  # reveal older lines
+            overshoot = PAD_Y - point.y()
+        elif point.y() > bottom:
+            direction = -1  # reveal newer lines
+            overshoot = point.y() - bottom
+        maximum = self._max_offset()
+        if (
+            direction == 0
+            or self.emulator.alt_screen
+            or maximum == 0
+            or (direction < 0 and self._scroll_offset == 0)
+            or (direction > 0 and self._scroll_offset >= maximum)
+        ):
+            self._stop_autoscroll()
+            return
+        # The further outside the edge, the faster the scroll (1..6 lines/tick).
+        speed = 1 + int(overshoot // max(1.0, self._cell_h))
+        self._autoscroll_dir = direction
+        self._autoscroll_speed = max(1, min(AUTOSCROLL_MAX_STEP, speed))
+        if not self._autoscroll_timer.isActive():
+            self._autoscroll_timer.start()
+
+    def _autoscroll_step(self) -> None:
+        if self._autoscroll_dir == 0 or self._sel_anchor is None or self._drag_point is None:
+            self._stop_autoscroll()
+            return
+        before = self._scroll_offset
+        self._scroll_by(self._autoscroll_dir * self._autoscroll_speed)
+        if self._scroll_offset == before:
+            self._stop_autoscroll()
+            return
+        self._update_selection_for_point(self._drag_point)
+
+    def _stop_autoscroll(self) -> None:
+        self._autoscroll_dir = 0
+        if self._autoscroll_timer.isActive():
+            self._autoscroll_timer.stop()
 
     def _mouse_command(self, fb: int, column: int, button: int, press: bool, motion: bool = False) -> None:
         """Report a mouse event using screen coordinates (not scrollback)."""
@@ -1052,6 +1180,8 @@ class TerminalView(QWidget):
             if cell is not None:
                 self._sel_anchor = cell
                 self._selection = (cell[0], cell[1], cell[0], cell[1])
+                self._drag_point = event.position()
+                self._stop_autoscroll()
                 self.update()
             return
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -1072,25 +1202,25 @@ class TerminalView(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        cell = self._cell_at(event.position().toPoint())
-        if cell is None:
-            return
+        point = event.position()
         reporting = self.emulator.mouse_mode != 0 and not (event.modifiers() & _SHIFT) and self._scroll_offset == 0
         if reporting and self.emulator.mouse_mode in (1002, 1003):
-            if self._mouse_down:
-                self._mouse_command(cell[0], cell[1], self._mouse_button, True, motion=True)
-            elif self.emulator.mouse_mode == 1003:
-                self._mouse_command(cell[0], cell[1], 3, True, motion=True)
+            cell = self._cell_at(point.toPoint())
+            if cell is not None:
+                if self._mouse_down:
+                    self._mouse_command(cell[0], cell[1], self._mouse_button, True, motion=True)
+                elif self.emulator.mouse_mode == 1003:
+                    self._mouse_command(cell[0], cell[1], 3, True, motion=True)
             return
         if self._sel_anchor is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            anchor = self._sel_anchor
-            if cell[0] > anchor[0] or (cell[0] == anchor[0] and cell[1] >= anchor[1]):
-                self._selection = (cell[0], cell[1], anchor[0], anchor[1])
-            else:
-                self._selection = (anchor[0], anchor[1], cell[0], cell[1])
-            self.update()
+            self._drag_point = point
+            self._update_selection_for_point(point)
+            self._update_autoscroll(point)
+            return
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        self._stop_autoscroll()
+        self._drag_point = None
         cell = self._cell_at(event.position().toPoint())
         reporting = self.emulator.mouse_mode != 0 and not (event.modifiers() & _SHIFT) and self._scroll_offset == 0
         if self._mouse_down and cell is not None and reporting:
@@ -1138,6 +1268,8 @@ class TerminalView(QWidget):
         copy_action = menu.addAction("Copy")
         copy_action.setEnabled(self._selection is not None)
         copy_action.triggered.connect(self.copy_selection)
+        copy_all_action = menu.addAction("Copy All Output (Ctrl+Shift+A)")
+        copy_all_action.triggered.connect(self.copy_all_output)
         paste_action = menu.addAction("Paste")
         paste_action.triggered.connect(self.paste_clipboard)
         menu.addSeparator()
@@ -1266,6 +1398,10 @@ class TerminalView(QWidget):
         super().focusInEvent(event)
 
     def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt naming
+        # If the window loses focus mid-drag the release event may never
+        # arrive; never leave the auto-scroll timer scrolling on its own.
+        self._stop_autoscroll()
+        self._drag_point = None
         if self.emulator.focus_events and self.pty is not None:
             self.pty.write(b"\x1b[O")
         self.update()

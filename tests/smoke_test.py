@@ -16,8 +16,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PyQt6.QtCore import QEvent, QSettings, Qt  # noqa: E402
-from PyQt6.QtGui import QGuiApplication, QInputMethodEvent, QKeyEvent  # noqa: E402
+from PyQt6.QtCore import QEvent, QPointF, QSettings, Qt  # noqa: E402
+from PyQt6.QtGui import QGuiApplication, QInputMethodEvent, QKeyEvent, QMouseEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QTabBar  # noqa: E402
 
 from deepterminal import promptstyle  # noqa: E402
@@ -51,6 +51,17 @@ def wait_until(app: QApplication, predicate, timeout: float = 8.0) -> bool:
 
 def key_event(key, modifiers=Qt.KeyboardModifier.NoModifier, text: str = "") -> QKeyEvent:
     return QKeyEvent(QEvent.Type.KeyPress, key, modifiers, text)
+
+
+def mouse_event(
+    event_type,
+    x: float,
+    y: float,
+    button=Qt.MouseButton.NoButton,
+    buttons=Qt.MouseButton.NoButton,
+) -> QMouseEvent:
+    position = QPointF(x, y)
+    return QMouseEvent(event_type, position, position, button, buttons, Qt.KeyboardModifier.NoModifier)
 
 
 def test_emulator() -> None:
@@ -312,6 +323,113 @@ def test_view_extras(app: QApplication) -> None:
         check("selection covers scrollback", "ime-ok" in text and len(text) > 500, str(len(text)))
         view.copy_selection()
         check("copy puts selection on the clipboard", "ime-ok" in QGuiApplication.clipboard().text())
+
+        QGuiApplication.clipboard().clear()
+        copied_lines = view.copy_all_output()
+        all_text = QGuiApplication.clipboard().text()
+        check(
+            "copy-all copies the whole scrollback",
+            copied_lines > 100 and "ime-ok" in all_text and "200" in all_text,
+            str(copied_lines),
+        )
+        check(
+            "copy-all starts and ends at real output",
+            not all_text.startswith("\n") and not all_text.endswith("\n"),
+            repr(all_text[:40]) + " ... " + repr(all_text[-20:]),
+        )
+        QGuiApplication.clipboard().clear()
+        view.keyPressEvent(
+            key_event(Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        )
+        check("Ctrl+Shift+A copies all output", "ime-ok" in QGuiApplication.clipboard().text())
+
+        view._scroll_by(-99999)
+        view._scroll_by(20)
+        offset_before = view._scroll_offset
+        view.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, 120, 120, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        )
+        view.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                120,
+                view.height() + 40,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        check(
+            "dragging below the view starts auto-scroll",
+            view._autoscroll_dir == -1 and view._autoscroll_timer.isActive(),
+            f"dir={view._autoscroll_dir}",
+        )
+        for _ in range(40):
+            view._autoscroll_step()
+        check(
+            "auto-scroll reveals newer lines",
+            offset_before > 0 and view._scroll_offset == 0 and view._selection is not None,
+            str(view._scroll_offset),
+        )
+        check(
+            "selection extends to the last row while auto-scrolling",
+            view._selection is not None and view._selection[2] == 0 and "200" in view.selection_text(),
+            str(view._selection),
+        )
+        view.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                120,
+                view.height() + 40,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        check(
+            "releasing the mouse stops auto-scroll",
+            not view._autoscroll_timer.isActive() and view._autoscroll_dir == 0,
+            f"dir={view._autoscroll_dir}",
+        )
+
+        view.mousePressEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                120,
+                view.height() - 30,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        anchor = view._sel_anchor
+        view.mouseMoveEvent(
+            mouse_event(QEvent.Type.MouseMove, 120, -40, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        )
+        check(
+            "dragging above the view starts auto-scroll upwards",
+            view._autoscroll_dir == 1 and view._autoscroll_timer.isActive(),
+            f"dir={view._autoscroll_dir}",
+        )
+        for _ in range(5):
+            view._autoscroll_step()
+        check(
+            "upward auto-scroll reveals older lines",
+            view._scroll_offset > 0
+            and anchor is not None
+            and view._selection is not None
+            and view._selection[0] > anchor[0],
+            str(view._scroll_offset),
+        )
+        view.mouseReleaseEvent(
+            mouse_event(QEvent.Type.MouseButtonRelease, 120, -40, Qt.MouseButton.LeftButton)
+        )
+
+        view._scroll_by(-99999)
+        view.select_all()
+        selection_before = view.selection_text()
+        view._on_output(b"\r\nselection-anchor-line\r\n")
+        check(
+            "selection stays on its content while output scrolls",
+            view.selection_text() == selection_before,
+            f"{len(selection_before)} -> {len(view.selection_text())}",
+        )
 
         view._write_input(b"echo find-me-token\r")
         wait_until(app, lambda: "find-me-token" in view.screen_text(), 3)

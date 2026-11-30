@@ -6,8 +6,17 @@ prompts and a small hackable Python codebase.
 
 ![DeepTerminal](docs/pic/screenshot.png)
 
-## What's new — 2.7.4
+## What's new — 2.8.0
 
+- **Copy the whole output in one go** — `Ctrl+Shift+A` sends the entire
+  scrollback (plus the visible screen) straight to the clipboard, and the
+  status bar reports how many lines were copied. Also in the right-click menu
+  as *Copy All Output*; in a full-screen program it copies that screen.
+- **Drag-select auto-scroll** — drag the mouse past the top or bottom edge of
+  the terminal and the view keeps scrolling, extending the selection so you
+  can keep dragging through long output. The further outside the edge, the
+  faster it scrolls. Selections also stay on their text while new output
+  arrives.
 - **Split view** — `Ctrl+Shift+E` puts a second terminal left/right,
   `Ctrl+Shift+O` top/bottom, Konsole style. Every pane keeps its own tabs.
 - **DTinfo shows the DeepTerminal icon inline** — chafa-style coloured
@@ -52,7 +61,8 @@ Full history and every past release: **[docs/README.md](docs/README.md)**.
 - **Auto font size**: the font scales with the window (or zoom with
   `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
 - **Search** across screen and scrollback (`Ctrl+Shift+F`) with highlight.
-- **Selection and clipboard**: drag select, double-click word, select all,
+- **Selection and clipboard**: drag select with auto-scroll past the top/bottom
+  edge, double-click word, select all, copy all output (`Ctrl+Shift+A`),
   copy/paste, middle-click paste, bracketed paste, X11 primary selection.
 - **Mouse reporting** for TUI programs (X10 and SGR 1006/1000/1002/1003),
   focus reporting; hold `Shift` to select text while an app owns the mouse.
@@ -125,6 +135,7 @@ shell's own prompt untouched and custom shells always keep theirs. The
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+Shift+E` / `Ctrl+Shift+O` | Split view left/right / top/bottom |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `Ctrl+Shift+A` | Copy the whole scrollback + screen |
 | `Ctrl+Insert` / `Shift+Insert` | Copy / paste (terminal convention) |
 | `Ctrl+Shift+F` | Find in terminal |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |

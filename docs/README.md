@@ -5,6 +5,8 @@ Every release and what changed in it. The main project page lives in
 
 ## Contents
 
+- [2.8.x](#28x)
+  - [2.8.0](#280--2026-11-30)
 - [2.7.x](#27x)
   - [2.7.4](#274--2026-11-23)
   - [2.7.3](#273--2026-11-23)
@@ -21,6 +23,27 @@ Every release and what changed in it. The main project page lives in
 - [2.1](#21)
 - [Beta 2 and Beta 1](#beta-2-and-beta-1)
 - [Screenshots](#screenshots)
+
+## 2.8.x
+
+### 2.8.0 — 2026-11-30
+
+- **Copy All Output** — `Ctrl+Shift+A` copies the complete buffer (scrollback
+  plus the visible screen) to the clipboard in one keystroke, without
+  selecting anything first. The status bar reports “Copied N lines to
+  clipboard”, and the right-click menu gains **Copy All Output**. In the
+  alternate screen (`vim`, `less`, `htop`) it copies the visible screen, so a
+  pager page can be grabbed quickly.
+- **Auto-scroll while drag-selecting** — dragging the pointer above the top or
+  below the bottom edge of the terminal keeps scrolling the viewport in that
+  direction and grows the selection with it, so a selection can run through
+  thousands of scrollback lines. The speed scales with the distance from the
+  edge (1–6 lines per 40 ms tick).
+- **Selections stay on their text** when the shell prints new output while a
+  selection exists: the endpoints now move with the content instead of
+  staying at fixed screen rows.
+- Tests: copy-all and `Ctrl+Shift+A`, upward/downward auto-scroll, selection
+  anchoring while output scrolls.
 
 ## 2.7.x
 
