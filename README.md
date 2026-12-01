@@ -6,29 +6,26 @@ prompts and a small hackable Python codebase.
 
 ![DeepTerminal](docs/pic/screenshot.png)
 
-## What's new — 2.8.0
+## What's new — 3.0.0
 
-- **Copy the whole output in one go** — `Ctrl+Shift+A` sends the entire
-  scrollback (plus the visible screen) straight to the clipboard, and the
-  status bar reports how many lines were copied. Also in the right-click menu
-  as *Copy All Output*; in a full-screen program it copies that screen.
-- **Drag-select auto-scroll** — drag the mouse past the top or bottom edge of
-  the terminal and the view keeps scrolling, extending the selection so you
-  can keep dragging through long output. The further outside the edge, the
-  faster it scrolls. Selections also stay on their text while new output
-  arrives.
-- **Split view** — `Ctrl+Shift+E` puts a second terminal left/right,
-  `Ctrl+Shift+O` top/bottom, Konsole style. Every pane keeps its own tabs.
-- **DTinfo shows the DeepTerminal icon inline** — chafa-style coloured
-  half-block art (`▀` cells, truecolour) beside the version info, the way
-  sysfetch/fastfetch do it. Type `DTinfo` in any tab.
-- **Styled prompts** — Arrow, Angled, Minimal, Powerline, Whale presets with
-  truecolour segments and a live preview in Settings.
-- **Immersive mode** — `F11` frameless fullscreen; the tab bar slides back in
-  from the top edge.
-- **`codeout`** — a fake system-boot flood of coloured log lines, just for fun.
-- Fixes: powerline colours no longer get stripped when the launcher sets
-  `NO_COLOR` (2.7.2), and DTinfo prints exactly once (2.7.3).
+A "workspace" release: DeepTerminal remembers what you were doing, and the
+tabs stop being islands.
+
+- **Session restore** — tabs, split layout and every shell's working directory
+  come back on the next launch. Can be turned off in Settings.
+- **Clickable links (Ctrl+Click)** — URLs, `~/paths` and `file.py:12:3`
+  locations in the output open in your browser or file manager. Hold Ctrl and
+  the cursor becomes a pointer over anything clickable.
+- **Activity dots** — output arriving in a background tab puts a `●` in front
+  of its title, cleared as soon as you switch to that tab.
+- **Broadcast input (`Ctrl+Shift+I`)** — type once and every pane in the window
+  receives it; handy for running the same command in several shells.
+- **Paste guard** — pasting more than one line asks first, so a block of
+  copied shell commands cannot run by accident.
+- **Copy on select** — optional X11-style auto-copy after selecting text.
+- **Command palette (`Ctrl+Shift+P`)** — every action in one fuzzy-searchable
+  list: new tabs, splits, rename, find, copy-all, broadcast, immersive mode,
+  settings.
 
 Full history and every past release: **[docs/README.md](docs/README.md)**.
 
@@ -57,6 +54,10 @@ Full history and every past release: **[docs/README.md](docs/README.md)**.
 - **Styled prompts**: presets with truecolour icons (❯ ➜ 🐳), custom symbol and
   colours, optional `username@host`, powerline segments, live preview.
 - **Scrollback** (default 5000 lines, configurable), mouse wheel and scrollbar.
+- **Session restore**: layout, tabs and working directories survive a restart.
+- **Clickable output**: Ctrl+click URLs, paths and `file:line:col` locations.
+- **Activity dots**: background tabs mark themselves when new output arrives.
+- **Broadcast input** (`Ctrl+Shift+I`) and a **command palette** (`Ctrl+Shift+P`).
 - **Reflow on resize**: the screen and scrollback re-wrap instead of clipping.
 - **Auto font size**: the font scales with the window (or zoom with
   `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).

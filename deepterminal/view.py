@@ -6,9 +6,10 @@ import os
 import re
 
 import pyte
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QUrl, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
+    QDesktopServices,
     QFocusEvent,
     QClipboard,
     QFont,
@@ -19,7 +20,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PyQt6.QtWidgets import QApplication, QMenu, QScrollBar, QWidget
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QScrollBar, QWidget
 
 from .about import DTINFO_RE, about_text
 from .codeout import (
@@ -181,11 +182,22 @@ class TerminalView(QWidget):
     find_requested = pyqtSignal()
     #: Emitted with the number of lines after a whole-output copy.
     copied = pyqtSignal(int)
+    #: User input written to the shell (used by the broadcast mode).
+    input_written = pyqtSignal(bytes)
+    #: Output arrived while this tab was hidden (used for the activity dot).
+    activity = pyqtSignal()
 
-    def __init__(self, config: Config, profile: ShellProfile, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        profile: ShellProfile,
+        parent: QWidget | None = None,
+        working_dir: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
         self.profile = profile
+        self._start_dir = working_dir
         self.theme = config.theme()
 
         self.emulator, self.stream = make_emulator(80, 24, config.get_int("scrollback"))
@@ -335,6 +347,8 @@ class TerminalView(QWidget):
             self.pty.write(self.profile.prompt_command.encode("utf-8"))
 
     def _working_directory(self) -> str:
+        if self._start_dir and os.path.isdir(self._start_dir):
+            return self._start_dir
         path = self.config.working_dir()
         if os.path.isdir(path):
             return path
@@ -405,6 +419,8 @@ class TerminalView(QWidget):
                 self._scroll_offset += scroll_delta
         self._sync_scrollbar()
         self._sync_title()
+        if not self.isVisible() and data:
+            self.activity.emit()
         if self._search_query.strip() != "" and not self._search_refresh_timer.isActive():
             self._search_refresh_timer.start()
         self._schedule_repaint()
@@ -915,6 +931,7 @@ class TerminalView(QWidget):
             self._scroll_offset = 0
             self._sync_scrollbar()
         self.pty.write(data)
+        self.input_written.emit(data)
         self.update()
 
     def zoom(self, direction: int) -> None:
@@ -1052,6 +1069,18 @@ class TerminalView(QWidget):
             self._paste_text(text)
 
     def _paste_text(self, text: str) -> None:
+        if self.config.get_bool("paste_guard") and ("\n" in text or "\r" in text):
+            lines = text.count("\n") + text.count("\r") + 1
+            answer = QMessageBox.question(
+                self.window(),
+                "Paste several lines?",
+                f"The clipboard contains {lines} lines.\n\n"
+                "Pasting line breaks into a shell can run commands immediately.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         normalized = text.replace("\r\n", "\r").replace("\n", "\r")
         data = normalized.encode("utf-8")
         if self.emulator.bracketed_paste:
@@ -1177,6 +1206,9 @@ class TerminalView(QWidget):
                 self._mouse_button = button
                 self._mouse_command(cell[0], cell[1], button, True)
                 return
+            if cell is not None and (modifiers & _CTRL):
+                if self._open_link_at(cell[0], cell[1]):
+                    return
             if cell is not None:
                 self._sel_anchor = cell
                 self._selection = (cell[0], cell[1], cell[0], cell[1])
@@ -1203,6 +1235,12 @@ class TerminalView(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt naming
         point = event.position()
+        if not self._mouse_down:
+            cell = self._cell_at(point.toPoint()) if (event.modifiers() & _CTRL) else None
+            over_link = bool(cell is not None and self._link_at(cell[0], cell[1]))
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor if over_link else Qt.CursorShape.IBeamCursor
+            )
         reporting = self.emulator.mouse_mode != 0 and not (event.modifiers() & _SHIFT) and self._scroll_offset == 0
         if reporting and self.emulator.mouse_mode in (1002, 1003):
             cell = self._cell_at(point.toPoint())
@@ -1232,6 +1270,8 @@ class TerminalView(QWidget):
             top_fb, top_column, bottom_fb, bottom_column = self._selection
             if (top_fb, top_column) == (bottom_fb, bottom_column):
                 self._selection = None
+        if self._selection is not None and self.config.get_bool("copy_on_select"):
+            self.copy_selection()
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt naming
@@ -1262,6 +1302,66 @@ class TerminalView(QWidget):
             self._mouse_command(cell[0], cell[1], button, True)
             return
         self._scroll_by(WHEEL_LINES if delta > 0 else -WHEEL_LINES)
+
+    # -- clickable links --------------------------------------------------
+    _LINK_RE = re.compile(
+        r"(?:https?://|ftp://|file://)[^\s<>\"'`]+"
+        r"|www\.[^\s<>\"'`]+"
+        r"|(?:~|\.\.?)?/[^\s<>\"'`:]+"
+        r"|[A-Za-z0-9_.-]+\.(?:py|md|txt|c|h|cpp|json|sh|toml|ini|conf|log|rs|go|js|ts|html|css|yml|yaml)"
+        r"(?::\d+){0,2}\b"
+    )
+
+    def current_directory(self) -> str:
+        """Directory the shell is in right now (used by session restore)."""
+        return self._shell_cwd()
+
+    def _shell_cwd(self) -> str:
+        """Working directory of the running shell (falls back to home)."""
+        if self.pty is not None and self.pty.pid:
+            try:
+                return os.readlink(f"/proc/{self.pty.pid}/cwd")
+            except OSError:
+                pass
+        return os.path.expanduser("~")
+
+    def _link_at(self, fb: int, column: int) -> str | None:
+        """The URL or path at cell (fb, column), if any."""
+        history = list(self.emulator.history.top)
+        text = self._line_text(fb, history)
+        if not text.strip():
+            return None
+        for match in self._LINK_RE.finditer(text):
+            start, end = match.span()
+            if start <= column < max(end, start + 1):
+                token = match.group(0).rstrip(".,;:!?)]}>'\"")
+                if len(token) > 3:
+                    return token
+        return None
+
+    def _open_link_at(self, fb: int, column: int) -> bool:
+        """Open the link under the cursor (Ctrl+click)."""
+        token = self._link_at(fb, column)
+        if not token:
+            return False
+        if token.startswith("www."):
+            token = "https://" + token
+        if re.match(r"^(?:https?|ftp|file)://", token):
+            QDesktopServices.openUrl(QUrl(token))
+            return True
+        # A path, optionally with :line[:column], like grep/compiler output.
+        candidates = [token]
+        suffix = re.match(r"^(.*?):(\d+)(?::\d+)?$", token)
+        if suffix:
+            candidates.insert(0, suffix.group(1))
+        for candidate in candidates:
+            expanded = os.path.expanduser(candidate)
+            if not os.path.isabs(expanded):
+                expanded = os.path.join(self._shell_cwd(), expanded)
+            if os.path.exists(expanded):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(expanded)))
+                return True
+        return False
 
     def _show_menu(self, point: QPoint) -> None:
         menu = QMenu(self)

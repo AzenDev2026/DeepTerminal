@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import platform
 from importlib.metadata import version as package_version
+from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer
 from PyQt6.QtGui import QCursor, QKeySequence, QShortcut
@@ -51,6 +53,12 @@ class MainWindow(QMainWindow):
         self._immersive = False
         self._hot_views: set[TerminalView] = set()
         self._focused_view: TerminalView | None = None
+        # 3.0: broadcast input, per-tab activity dots and session restore.
+        self._broadcast = False
+        self._dirty: set[TerminalView] = set()
+        self._tab_base: dict[TerminalView, str] = {}
+        # 会话文件跟 settings 放一起（测试用临时 settings 时也不会污染真实配置）
+        self._session_path = Path(self.config.settings.fileName()).parent / "session.json"
 
         # Split view state: panes are QTabWidgets inside a QSplitter tree.
         self._panes: list[QTabWidget] = []
@@ -74,10 +82,11 @@ class MainWindow(QMainWindow):
         self._install_shortcuts()
         self._apply_chrome()
         self._build_immersive_hint()
-        if self.new_tab() is None and self.default_shell != "bash":
-            # Do not leave an empty window when the saved shell disappears.
-            self.default_shell = "bash"
-            self.new_tab("bash")
+        if not self._restore_session():
+            if self.new_tab() is None and self.default_shell != "bash":
+                # Do not leave an empty window when the saved shell disappears.
+                self.default_shell = "bash"
+                self.new_tab("bash")
 
     @property
     def tabs(self) -> QTabWidget:
@@ -325,16 +334,23 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=lambda: self.split_view(Qt.Orientation.Vertical))
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_immersive)
         QShortcut(QKeySequence("Shift+F11"), self, activated=self.toggle_fullscreen)
+        QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=self.open_palette)
+        QShortcut(QKeySequence("Ctrl+Shift+I"), self, activated=self.toggle_broadcast)
 
     # -- tabs ------------------------------------------------------------
-    def new_tab(self, shell_key: str | None = None, tabs: QTabWidget | None = None) -> TerminalView | None:
+    def new_tab(
+        self,
+        shell_key: str | None = None,
+        tabs: QTabWidget | None = None,
+        working_dir: str | None = None,
+    ) -> TerminalView | None:
         try:
             profile = resolve_profile(self.config, shell_key or self.default_shell)
         except ShellError as error:
             QMessageBox.warning(self, "Shell unavailable", str(error))
             return None
         target = tabs if tabs is not None else self._active_tabs()
-        view = TerminalView(self.config, profile)
+        view = TerminalView(self.config, profile, working_dir=working_dir)
         view.title_changed.connect(lambda title, widget=view: self._on_title_changed(widget, title))
         view.restart_requested.connect(lambda widget=view: widget.restart())
         view.find_requested.connect(self.open_find)
@@ -344,10 +360,13 @@ class MainWindow(QMainWindow):
                 f"Copied {lines} line{'s' if lines != 1 else ''} to clipboard"
             )
         )
+        view.activity.connect(lambda widget=view: self._on_view_activity(widget))
+        view.input_written.connect(lambda data, widget=view: self._on_view_input(widget, data))
         view.installEventFilter(self)
         self._hot_views.add(view)
         self._view_pane[view] = target
         index = target.addTab(view, profile.label)
+        self._tab_base[view] = profile.label
         target.setTabToolTip(index, f"{profile.label} — {' '.join(profile.argv)}")
         self._install_close_button(view)
         target.setCurrentIndex(index)
@@ -458,7 +477,7 @@ class MainWindow(QMainWindow):
             return
         index = tabs.indexOf(view)
         if index >= 0:
-            tabs.setTabText(index, title)
+            self._set_tab_text(view, title)
             if tabs.currentIndex() == index:
                 self._update_window_title()
 
@@ -470,7 +489,7 @@ class MainWindow(QMainWindow):
         if index < 0 or view in self._renamed_tabs:
             return
         text = title.strip() or view.profile.label
-        tabs.setTabText(index, text)
+        self._set_tab_text(view, text)
         if tabs.currentIndex() == index:
             self._update_window_title()
 
@@ -482,6 +501,9 @@ class MainWindow(QMainWindow):
         if isinstance(view, TerminalView):
             view.setFocus()
             self._focused_view = view
+            if view in self._dirty:
+                self._dirty.discard(view)
+                self._set_tab_text(view, self._tab_base.get(view, view.profile.label))
         self._refresh_close_buttons()
         self._update_window_title()
         self._update_status()
@@ -505,7 +527,210 @@ class MainWindow(QMainWindow):
             text = f"{count} sessions"
         if len(self._panes) > 1:
             text += f" · split ×{len(self._panes)}"
+        if self._broadcast:
+            text += " · ⇄ broadcast"
         self.status_label.setText(text)
+
+    # -- 3.0: activity dots, broadcast input, palette, session restore ----
+    def _set_tab_text(self, view: TerminalView, text: str) -> None:
+        """Tab label, prefixed with a dot while the tab has unread output."""
+        self._tab_base[view] = text
+        tabs = self._view_pane.get(view)
+        if tabs is None:
+            return
+        index = tabs.indexOf(view)
+        if index < 0:
+            return
+        tabs.setTabText(index, ("● " if view in self._dirty else "") + text)
+
+    def _on_view_activity(self, view: TerminalView) -> None:
+        tabs = self._view_pane.get(view)
+        if tabs is None or tabs.currentWidget() is view or view in self._dirty:
+            return
+        self._dirty.add(view)
+        self._set_tab_text(view, self._tab_base.get(view, view.profile.label))
+
+    def _on_view_input(self, view: TerminalView, data: bytes) -> None:
+        if not self._broadcast or not data:
+            return
+        for other in list(self._view_pane):
+            if other is view or other.pty is None:
+                continue
+            try:
+                if other.pty.alive():
+                    other.pty.write(data)
+            except Exception:  # a dying pty must never break typing
+                pass
+
+    def toggle_broadcast(self) -> None:
+        self._broadcast = not self._broadcast
+        self._show_status(
+            "Broadcast input ON — everything you type goes to every pane"
+            if self._broadcast
+            else "Broadcast input OFF"
+        )
+
+    def open_palette(self) -> None:
+        from .palette import CommandPalette
+
+        tabs = self._active_tabs()
+        view = tabs.currentWidget()
+
+        def copy_all() -> None:
+            if isinstance(view, TerminalView):
+                view.copy_all_output()
+
+        actions = [
+            ("New tab: PowerShell 7", "pwsh", lambda: self.new_tab("pwsh")),
+            ("New tab: Bash", "bash", lambda: self.new_tab("bash")),
+            ("New tab: custom shell", "custom", lambda: self.new_tab("custom")),
+            ("Split left/right", "Ctrl+Shift+E", lambda: self.split_view(Qt.Orientation.Horizontal)),
+            ("Split top/bottom", "Ctrl+Shift+O", lambda: self.split_view(Qt.Orientation.Vertical)),
+            ("Rename current tab", "", lambda: self._rename_tab(tabs.currentIndex(), tabs)),
+            ("Close current tab", "Ctrl+W", self.close_current_tab),
+            ("Find in scrollback", "Ctrl+Shift+F", self.open_find),
+            ("Copy all output", "Ctrl+Shift+A", copy_all),
+            ("Toggle broadcast input", "Ctrl+Shift+I", self.toggle_broadcast),
+            ("Toggle immersive mode", "F11", self.toggle_immersive),
+            ("Settings", "Ctrl+,", self.open_settings),
+            ("About DeepTerminal", "", self.show_about),
+        ]
+        CommandPalette(actions, self).exec()
+
+    # -- session restore ---------------------------------------------------
+    def _save_session(self) -> None:
+        if not self.config.get_bool("restore_session"):
+            try:
+                self._session_path.unlink()
+            except OSError:
+                pass
+            return
+        tree = self._dump_widget(self.splitter)
+        if tree is None:
+            return
+        try:
+            self._session_path.parent.mkdir(parents=True, exist_ok=True)
+            self._session_path.write_text(
+                json.dumps({"version": 3, "tree": tree}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _dump_widget(self, widget):
+        if isinstance(widget, QSplitter):
+            items = []
+            for i in range(widget.count()):
+                child = widget.widget(i)
+                if isinstance(child, (QSplitter, QTabWidget)):
+                    dumped = self._dump_widget(child)
+                    if dumped is not None:
+                        items.append(dumped)
+            if not items:
+                return None
+            if len(items) == 1:
+                return items[0]
+            return {
+                "type": "split",
+                "orientation": "h" if widget.orientation() == Qt.Orientation.Horizontal else "v",
+                "sizes": widget.sizes(),
+                "items": items,
+            }
+        if isinstance(widget, QTabWidget):
+            tabs = []
+            for i in range(widget.count()):
+                view = widget.widget(i)
+                if isinstance(view, TerminalView):
+                    tabs.append({"shell": view.profile.key, "cwd": view.current_directory()})
+            if not tabs:
+                return None
+            return {"type": "pane", "current": widget.currentIndex(), "tabs": tabs}
+        return None
+
+    def _restore_session(self) -> bool:
+        if not self.config.get_bool("restore_session"):
+            return False
+        try:
+            data = json.loads(self._session_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        tree = data.get("tree") if isinstance(data, dict) else None
+        if not isinstance(tree, dict):
+            return False
+
+        # Drop the empty pane that __init__ created; rebuild from the file.
+        placeholder = self._root_tabs
+        while self.splitter.count():
+            child = self.splitter.widget(0)
+            child.setParent(None)
+        self._panes.clear()
+        self._tab_bars.clear()
+        self._view_pane.clear()
+        placeholder.deleteLater()
+
+        if tree.get("type") == "split":
+            self._build_into(self.splitter, tree)
+        else:
+            built = self._build_node(tree)
+            if built is not None:
+                self.splitter.addWidget(built)
+
+        for tabs in list(self._panes):
+            if tabs.count() == 0:
+                self._remove_pane(tabs)
+        if not self._panes:
+            self._root_tabs = self._make_tab_widget(primary=True)
+            self._panes.append(self._root_tabs)
+            self.splitter.addWidget(self._root_tabs)
+            return False
+        self._root_tabs = self._panes[0]
+        for pane in self._panes:
+            view = pane.currentWidget()
+            if isinstance(view, TerminalView):
+                self._focused_view = view
+                break
+        self._update_window_title()
+        self._update_status()
+        return True
+
+    def _build_into(self, splitter: QSplitter, node: dict) -> None:
+        horizontal = node.get("orientation", "h") == "h"
+        splitter.setOrientation(
+            Qt.Orientation.Horizontal if horizontal else Qt.Orientation.Vertical
+        )
+        for child in node.get("items", []):
+            widget = self._build_node(child)
+            if widget is not None:
+                splitter.addWidget(widget)
+        sizes = node.get("sizes")
+        if isinstance(sizes, list) and len(sizes) == splitter.count():
+            splitter.setSizes(sizes)
+
+    def _build_node(self, node: dict):
+        if not isinstance(node, dict):
+            return None
+        if node.get("type") == "pane":
+            tabs = self._make_tab_widget(primary=not self._panes)
+            self._panes.append(tabs)
+            for entry in node.get("tabs", []):
+                shell = entry.get("shell") or self.default_shell
+                try:
+                    resolve_profile(self.config, shell)
+                except ShellError:
+                    continue  # shell vanished since last run: skip that tab
+                self.new_tab(shell, tabs, working_dir=entry.get("cwd"))
+            if tabs.count():
+                current = node.get("current", 0)
+                tabs.setCurrentIndex(max(0, min(int(current or 0), tabs.count() - 1)))
+            return tabs
+        if node.get("type") == "split":
+            split = QSplitter(Qt.Orientation.Horizontal)
+            split.setObjectName("splitView")
+            split.setChildrenCollapsible(False)
+            split.setHandleWidth(2)
+            self._build_into(split, node)
+            return split
+        return None
 
     # -- events ----------------------------------------------------------
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt naming
@@ -552,6 +777,7 @@ class MainWindow(QMainWindow):
             self._find_dialog.close()
             self._find_dialog = None
         self.config.save_geometry(bytes(self.saveGeometry()))
+        self._save_session()
         for tabs in self._panes:
             for index in range(tabs.count()):
                 view = tabs.widget(index)

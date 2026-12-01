@@ -803,6 +803,120 @@ def test_marker_consumption() -> None:
     check("split DTinfo marker still counts once", len(dtinfo_calls) == 2, str(len(dtinfo_calls)))
 
 
+def test_links(app: QApplication) -> None:
+    """Ctrl+click needs to find the URL/path under a cell."""
+    view = TerminalView.__new__(TerminalView)
+    # Build against a real emulator buffer without spawning a shell.
+    from deepterminal.config import Config as _Config
+
+    import tempfile as _tempfile
+
+    _tmp = _tempfile.mkdtemp()
+    config = _Config(QSettings(str(Path(_tmp) / "settings.ini"), QSettings.Format.IniFormat))
+    emulator, stream = make_emulator(60, 6, 100)
+    view.emulator = emulator
+    view.stream = stream
+    stream.feed(b"visit https://example.com/x and /tmp for more\r\n")
+
+    found = None
+    history = list(view.emulator.history.top)
+    for fb in range(0, view.emulator.lines):
+        text = view._line_text(fb, history)
+        if "example.com" in text:
+            found = (fb, text.index("example.com") + 2)
+            break
+    check("link: URL row is on screen", found is not None)
+    if found:
+        token = view._link_at(*found)
+        check("link: URL detected under the cell", token == "https://example.com/x", str(token))
+        check("link: plain text is not a link", view._link_at(found[0], 0) is None)
+    stream.feed(b"rror: main.py:12:3\r\n")
+    row = None
+    history = list(view.emulator.history.top)
+    for fb in range(0, view.emulator.lines):
+        text = view._line_text(fb, history)
+        if "main.py:12" in text:
+            row = (fb, text.index("main.py") + 2)
+            break
+    if row:
+        check("link: path with :line detected", view._link_at(*row) == "main.py:12:3", str(view._link_at(*row)))
+
+
+def test_session_and_tabs(app: QApplication) -> None:
+    """Session restore, activity dots and broadcast mode."""
+    with tempfile.TemporaryDirectory() as directory:
+        settings_path = str(Path(directory) / "settings.ini")
+        config = Config(QSettings(settings_path, QSettings.Format.IniFormat))
+        config.set("shell", "bash")
+        config.sync()
+
+        window = MainWindow(config=config)
+        app.processEvents()
+        window.new_tab("bash")
+        app.processEvents()
+        window.split_view(Qt.Orientation.Horizontal)
+        app.processEvents()
+        panes = len(window._panes)
+        tabs = sum(pane.count() for pane in window._panes)
+
+        pane = window._panes[0]
+        first = pane.widget(0)
+        pane.setCurrentIndex(1)
+        app.processEvents()
+        window._on_view_activity(first)
+        check("activity: hidden tab gets a dot", pane.tabText(0).startswith("● "), pane.tabText(0))
+        pane.setCurrentIndex(0)
+        app.processEvents()
+        check("activity: dot clears on focus", not pane.tabText(0).startswith("● "), pane.tabText(0))
+
+        window.toggle_broadcast()
+        check("broadcast: toggles on", window._broadcast)
+        window.toggle_broadcast()
+        check("broadcast: toggles off", not window._broadcast)
+
+        window.close()
+        app.processEvents()
+
+        session_file = Path(settings_path).parent / "session.json"
+        check("session: file written on close", session_file.exists(), str(session_file))
+        if session_file.exists():
+            import json as _json
+
+            payload = _json.loads(session_file.read_text(encoding="utf-8"))
+            check("session: stores a tree", isinstance(payload.get("tree"), dict), str(payload)[:80])
+
+        restored_config = Config(QSettings(settings_path, QSettings.Format.IniFormat))
+        restored = MainWindow(config=restored_config)
+        app.processEvents()
+        check("session: panes restored", len(restored._panes) == panes, f"{len(restored._panes)} vs {panes}")
+        check(
+            "session: tabs restored",
+            sum(pane.count() for pane in restored._panes) == tabs,
+            f"{sum(pane.count() for pane in restored._panes)} vs {tabs}",
+        )
+        restored.close()
+        app.processEvents()
+
+
+def test_palette() -> None:
+    from deepterminal.palette import score
+
+    check("palette: substring matches", score("split", "Split left/right") > 0)
+    check("palette: fuzzy subsequence matches", score("splr", "Split left/right") > 0)
+    check("palette: gibberish is filtered out", score("zzzz", "Split left/right") < 0)
+
+
+def test_paste_single_line(app: QApplication) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        config = Config(QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat))
+        config.set("shell", "bash")
+        view = TerminalView(config, bash_profile(config))
+        check("paste: single line needs no confirmation", wait_until(app, lambda: view.pty is not None))
+        view._paste_text("echo hi")
+        check("paste: single line writes through", view.pty is not None and not view._exited)
+        view.shutdown()
+
+
 def main() -> int:
     app = QApplication(sys.argv[:1])
     test_emulator()
@@ -815,6 +929,10 @@ def main() -> int:
     test_codeout_e2e(app)
     test_marker_consumption()
     test_window(app)
+    test_links(app)
+    test_session_and_tabs(app)
+    test_palette()
+    test_paste_single_line(app)
     test_themes()
     test_about_banner()
     if FAILURES:

@@ -191,6 +191,21 @@ class SettingsDialog(QDialog):
             self.auto_clear.setChecked(self.config.get_bool("auto_clear"))
             form.addRow("", self.auto_clear)
 
+            self.copy_on_select = QCheckBox("Copy the selection automatically")
+            self.copy_on_select.setToolTip("Selecting text puts it on the clipboard right away, no Ctrl+Shift+C needed.")
+            self.copy_on_select.setChecked(self.config.get_bool("copy_on_select"))
+            form.addRow("", self.copy_on_select)
+
+            self.paste_guard = QCheckBox("Ask before pasting several lines")
+            self.paste_guard.setToolTip("Protects against accidentally running commands pasted from a web page.")
+            self.paste_guard.setChecked(self.config.get_bool("paste_guard"))
+            form.addRow("", self.paste_guard)
+
+            self.restore_session = QCheckBox("Restore tabs, splits and folders on start")
+            self.restore_session.setToolTip("Reopens the previous layout, tabs and working directories.")
+            self.restore_session.setChecked(self.config.get_bool("restore_session"))
+            form.addRow("", self.restore_session)
+
         return self._page(build)
 
     def _build_prompt_page(self) -> QWidget:
@@ -465,6 +480,9 @@ class SettingsDialog(QDialog):
             "cursor_blink": self.blink.isChecked(),
             "auto_font": self.auto_font.isChecked(),
             "auto_clear": self.auto_clear.isChecked(),
+            "copy_on_select": self.copy_on_select.isChecked(),
+            "paste_guard": self.paste_guard.isChecked(),
+            "restore_session": self.restore_session.isChecked(),
             "prompt": self.format_edit.text(),
             "prompt_style": self.style_combo.currentData(),
             "prompt_symbol": self.symbol_edit.text().strip(),

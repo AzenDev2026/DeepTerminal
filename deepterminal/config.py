@@ -10,7 +10,7 @@ from PyQt6.QtCore import QSettings
 ORG = "AzenDev"
 APP = "DeepTerminal"
 APP_NAME = "DeepTerminal"
-APP_VERSION = "2.8.0"
+APP_VERSION = "3.0.0"
 
 #: Selectable default shells. "custom" means the command in ``custom_shell``.
 SHELL_CHOICES = ("pwsh", "bash", "custom")
@@ -50,6 +50,10 @@ DEFAULTS: dict[str, object] = {
     # New in 2.6.1: run `clear` automatically each time a shell opens
     # (bash / PowerShell tabs) so the screen always starts fresh.
     "auto_clear": True,
+    # New in 3.0: quality-of-life switches.
+    "copy_on_select": False,
+    "paste_guard": True,
+    "restore_session": True,
 }
 
 #: Terminal palettes. Colours map the 16 ANSI names pyte produces; values are

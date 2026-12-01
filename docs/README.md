@@ -5,6 +5,8 @@ Every release and what changed in it. The main project page lives in
 
 ## Contents
 
+- [3.0.x](#30x)
+  - [3.0.0](#300--2026-12-01)
 - [2.8.x](#28x)
   - [2.8.0](#280--2026-11-30)
 - [2.7.x](#27x)
@@ -23,6 +25,38 @@ Every release and what changed in it. The main project page lives in
 - [2.1](#21)
 - [Beta 2 and Beta 1](#beta-2-and-beta-1)
 - [Screenshots](#screenshots)
+
+## 3.0.x
+
+### 3.0.0 — 2026-12-01
+
+The "workspace" release. Everything here is about keeping context between
+sessions and making the tabs work together.
+
+- **Session restore** — on exit DeepTerminal saves the splitter tree (panes,
+  orientation and sizes), every tab's shell and the shell's current working
+  directory (read from `/proc/<pid>/cwd`) to `session.json` next to the
+  settings file. The next start rebuilds the layout and `cd`s each shell back
+  into place. Toggle: *Settings → Restore tabs, splits and folders on start*.
+- **Clickable output** — Ctrl+click a URL, `www.` address, `~/path` or a
+  `file.py:12:3` location and it opens in the browser / file manager. The
+  cursor turns into a pointer while Ctrl is held over something clickable.
+  Paths are resolved against the shell's working directory; missing files are
+  simply ignored.
+- **Activity dots** — a background tab that receives output gets `● ` in front
+  of its title; switching to the tab clears it.
+- **Broadcast input (`Ctrl+Shift+I`)** — keystrokes go to every terminal view in
+  the window (written straight to each PTY, so nothing is echoed twice). The
+  status bar shows `⇄ broadcast` while it is on.
+- **Paste guard** — pasting text that contains line breaks asks for
+  confirmation first (default on, *Settings → Ask before pasting several
+  lines*).
+- **Copy on select** — optional X11-style copy as soon as a selection is made.
+- **Command palette (`Ctrl+Shift+P`)** — a fuzzy-searchable list of window
+  actions (new tabs, splits, rename, find, copy-all, broadcast, immersive,
+  settings, about). `Up`/`Down` navigate, `Enter` runs, `Esc` closes.
+- Settings page gained the three new behaviour switches; `APP_VERSION` is now
+  `3.0.0`.
 
 ## 2.8.x
 
