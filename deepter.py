@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         from deepterminal import native
 
         native.load_library()
-    except (ImportError, RuntimeError) as error:
+    except (ImportError, RuntimeError, AttributeError) as error:
         print(f"DeepTerminal cannot start: {error}", file=sys.stderr)
         return 1
     if native.version() != APP_VERSION:

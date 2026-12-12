@@ -99,6 +99,8 @@ class PtyProcess(QObject):
             chunks.append(self._buffer.raw[:count])
         if chunks:
             self.output.emit(b"".join(chunks))
+            if self._handle != handle:  # a slot may have shut the tab down
+                return
         if self._lib.dt_pty_exited(handle):
             code = self._lib.dt_pty_exit_code(handle)
             self._poll_timer.stop()
