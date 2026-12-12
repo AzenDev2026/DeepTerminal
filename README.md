@@ -1,31 +1,39 @@
 # DeepTerminal
 
 A native **Qt terminal for Linux**: run PowerShell 7, Bash or any shell on a real
-pseudo-terminal, with tabs, split view, scrollback, search, IME input, styled
-prompts and a small hackable Python codebase.
+pseudo-terminal, with tabs, split view, scrollback, search, IME input and
+styled prompts. The terminal engine and PTY process live in a C++20 core; the
+Qt interface and the shell/prompt integrations are Python. DeepTerminal 5.0.0
+is the first release of that native-core migration.
 
 ![DeepTerminal](docs/pic/screenshot.png)
 
-## What's new — 3.0.0
+## What's new — 5.0.0
 
-A "workspace" release: DeepTerminal remembers what you were doing, and the
-tabs stop being islands.
+The native-core release. The most performance-sensitive half of DeepTerminal
+moved from Python to C++20, while the Python/Qt layer stays for the UI,
+settings, prompt design and the `codeout` easter egg.
 
-- **Session restore** — tabs, split layout and every shell's working directory
-  come back on the next launch. Can be turned off in Settings.
-- **Clickable links (Ctrl+Click)** — URLs, `~/paths` and `file.py:12:3`
-  locations in the output open in your browser or file manager. Hold Ctrl and
-  the cursor becomes a pointer over anything clickable.
-- **Activity dots** — output arriving in a background tab puts a `●` in front
-  of its title, cleared as soon as you switch to that tab.
-- **Broadcast input (`Ctrl+Shift+I`)** — type once and every pane in the window
-  receives it; handy for running the same command in several shells.
-- **Paste guard** — pasting more than one line asks first, so a block of
-  copied shell commands cannot run by accident.
-- **Copy on select** — optional X11-style auto-copy after selecting text.
-- **Command palette (`Ctrl+Shift+P`)** — every action in one fuzzy-searchable
-  list: new tabs, splits, rename, find, copy-all, broadcast, immersive mode,
-  settings.
+- **New C++20 terminal core** (`native/`) — a from-scratch VT/xterm engine:
+  UTF-8 input, CSI/ESC/OSC parsing, cursor addressing, scroll regions,
+  alternate screen, origin mode, DEC graphics charsets, insert/delete,
+  tabs, 16/256/true-colour SGR, title reporting, bell and device-status
+  replies. `pyte` is no longer a dependency.
+- **Native PTY layer** — `forkpty`/`execvpe`, a dedicated reader thread,
+  `SIGWINCH` resizing, process-group hangup and `waitpid` reaping all happen
+  in C++; the Qt side drains a byte queue on a small timer.
+- **Scrollback + reflow in C++** — the 5000-line scrollback, soft-wrap
+  tracking and resize reflow now live in the native screen, so growing or
+  shrinking the window never clips or loses text.
+- **Thin `ctypes` bridge** — `deepterminal/native.py` maps the C ABI
+  (`native/include/deepterminal_core.h`) to Python; `emulator.py` and
+  `ptyproc.py` keep their old public surface, so the Qt view barely changed.
+- **Same features, less Python in the hot path** — tabs, splits, session
+  restore, broadcast input, clickable links, search, selection, mouse
+  reporting, IME, styled prompts and DTinfo are unchanged.
+- **Build once** — `./build.sh` compiles the core and runs its C++ unit
+  tests; `install.sh` does it automatically before creating the desktop
+  entry.
 
 Full history and every past release: **[docs/README.md](docs/README.md)**.
 
@@ -39,10 +47,10 @@ Full history and every past release: **[docs/README.md](docs/README.md)**.
 
 - **Real terminal**: PTY with job control (`Ctrl+C`, `Ctrl+Z`), `isatty()`,
   `stty size`, `ssh`, `sudo`, `tmux`, `vim`, `less`, `htop`.
-- **Wide ANSI/xterm support** through pyte: cursor addressing,
-  erase/insert/delete, scroll regions, autowrap, alternate screen, origin mode,
-  character sets, 16/256/true-colour SGR, bold, italic, underline, reverse,
-  strikethrough.
+- **Wide ANSI/xterm support** through the native C++ engine: cursor
+  addressing, erase/insert/delete, scroll regions, autowrap, alternate screen,
+  origin mode, character sets, 16/256/true-colour SGR, bold, italic,
+  underline, reverse, strikethrough.
 - **Tabs**: per-tab shell, hover close buttons, middle-click to close,
   double-click to rename, restart, duplicate, drag to reorder.
 - **Split view**: `Ctrl+Shift+E` left/right, `Ctrl+Shift+O` top/bottom; closing
@@ -87,14 +95,16 @@ cd DeepTerminal
 bash install.sh
 ```
 
-The installer creates `.venv`, installs the dependencies and adds
-**DeepTerminal** to the application menu (with icon and desktop entry).
+The installer builds the C++ core, creates `.venv`, installs the Python
+dependencies and adds **DeepTerminal** to the application menu (with icon and
+desktop entry).
 
 ### Run without installing
 
 ```bash
 git clone https://github.com/AzenDev2026/DeepTerminal.git
 cd DeepTerminal
+./build.sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python deepter.py
 ```
@@ -109,7 +119,9 @@ bash install.sh --uninstall
 
 - Linux (X11 or Wayland; tested on KDE Wayland)
 - Python 3.10+ (3.14 tested)
-- PyQt6 and pyte (installed by the installer)
+- PyQt6 (installed by the installer)
+- CMake 3.16+ and a C++20 compiler (g++ 11+ or clang++ 14+) to build the
+  native core
 - PowerShell 7 (`pwsh`) and/or Bash; other shells work through the custom
   command
 
@@ -171,26 +183,35 @@ blinking apply immediately.
 
 - No sixel or kitty graphics protocol; DTinfo draws the icon as half-block
   text art instead.
-- No shell integration (OSC 7 current directory) or clickable hyperlinks yet.
+- No OSC 7 shell-integration directory tracking and no OSC 8 hyperlinks yet;
+  Ctrl+click detects URLs and paths in the visible text instead.
 - Mouse reporting supports X10 and SGR (1000/1002/1003/1006), not 1005/1015.
 - Search is single-line and capped at 5000 matches.
 - Selection/search anchors can drift if new output arrives while you interact
   with scrollback; the viewport itself stays anchored.
-- No session restore (tabs and split panes are not remembered across launches).
 - Linux only.
 
 ## Development
 
 ```
 deepter.py                 launcher: argument parsing, QApplication, main window
+build.sh                   builds the C++ core + copies the .so + runs ctest
+native/
+  CMakeLists.txt           CMake project for libdeepterminal_core.so
+  include/deepterminal_core.h   stable C ABI used by Python
+  src/terminal.{h,cpp}     VT/xterm parser, cell grid, scrollback, reflow
+  src/pty_process.{h,cpp}  forkpty, reader thread, resize, signals, waitpid
+  src/c_api.cpp            C ABI wrapper around the C++ classes
+  tests/core_test.cpp      native core unit checks
 deepterminal/
+  native.py                ctypes bindings for the C ABI
   config.py                QSettings wrapper, themes, application constants
   promptstyle.py           styled prompt presets, PS1/prompt builders, preview
   art.py                   chafa-style icon art for DTinfo (half blocks)
   about.py                 DTinfo text + shell-side marker
   shells.py                shell profiles, prompt setup, environment
-  ptyproc.py               PTY + child process, SIGWINCH, output reader thread
-  emulator.py              pyte screen with alternate screen, mouse modes, title
+  ptyproc.py               Qt wrapper around the native PTY queue
+  emulator.py              Python adapter over the native screen
   view.py                  QPainter terminal widget: input, selection, search, IME
   find_dialog.py           non-modal find bar
   settings_dialog.py       sidebar settings dialog with the prompt designer
@@ -199,19 +220,27 @@ tests/smoke_test.py        headless checks (offscreen Qt, real bash PTY)
 tests/make_screenshot.py   regenerates docs/pic/screenshot.png offscreen
 ```
 
-The widget paints the pyte cell grid directly, so the terminal behaves like a
-native Qt control: theme tokens come from `config.py`, selection and search
-highlights are painted in the same grid, and keyboard/mouse/IME events are
-translated to the byte sequences a real terminal sends.
+The Qt view paints the native cell grid directly: theme tokens come from
+`config.py`, selection and search highlights are painted in the same grid, and
+keyboard/mouse/IME events are translated to the byte sequences a real terminal
+sends. The C++ core exposes cells through a small C ABI instead of binding a
+Python extension module, which keeps the build a plain CMake shared library.
 
 ## Tests
 
-The headless suite drives a real `bash` on a PTY and checks the emulator, key
-encoding, alternate screen, colours, scrollback, selection, clipboard, search,
-mouse reporting, split view, DTinfo art and resize:
+The headless suite drives a real `bash` on the native PTY and checks the
+emulator, key encoding, alternate screen, colours, scrollback, selection,
+clipboard, search, mouse reporting, split view, DTinfo art and resize:
 
 ```bash
+./build.sh
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/smoke_test.py
+```
+
+`./build.sh` also runs the C++ core tests through CTest. To run them directly:
+
+```bash
+ctest --test-dir build/native --output-on-failure
 ```
 
 ## License

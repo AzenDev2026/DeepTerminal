@@ -28,7 +28,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
-#: OSC marker the shell-side ``codeout`` function prints. pyte silently
+#: OSC marker the shell-side ``codeout`` function prints. The native parser
 #: swallows unknown OSC sequences, so nothing of this ever reaches the screen.
 TRIGGER_RE = re.compile(rb"\x1b\]663;codeout([^\x07]*)\x07")
 
@@ -310,7 +310,7 @@ def pwsh_codeout_setup() -> str:
 class CodeoutRunner(QObject):
     """A QTimer that floods the terminal with fake log lines.
 
-    The view feeds every ``line_ready`` line into its own pyte screen, so
+    The view feeds every ``line_ready`` line into its own native screen, so
     the whole show stays client-side: exact timing, no shell involved.
     """
 

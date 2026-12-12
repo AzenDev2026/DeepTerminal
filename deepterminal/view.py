@@ -1,11 +1,10 @@
-"""Terminal widget: a PTY on one side, a painted pyte screen on the other."""
+"""Terminal widget: a native PTY on one side, a painted C++ cell grid on the other."""
 
 from __future__ import annotations
 
 import os
 import re
 
-import pyte
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QUrl, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -34,7 +33,7 @@ from .codeout import (
     read_config,
 )
 from .config import Config, default_font_family, get_theme, program_dir
-from .emulator import TerminalScreen, make_emulator
+from .emulator import ByteStream, TerminalScreen, make_emulator
 from .ptyproc import PtyProcess
 from .shells import ShellProfile, build_environment
 
@@ -359,7 +358,7 @@ class TerminalView(QWidget):
     def restart(self) -> None:
         self.shutdown()
         self.emulator.reset()
-        self.stream = pyte.ByteStream(self.emulator)
+        self.stream = ByteStream(self.emulator)
         self._scroll_offset = 0
         self._seen_scroll = 0
         self._selection = None
@@ -526,7 +525,7 @@ class TerminalView(QWidget):
     def _scan_dtinfo(self, data: bytes) -> None:
         """Catch the invisible OSC marker the shell-side ``DTinfo`` prints.
 
-        pyte swallows unknown OSC sequences, so the marker never reaches the
+        the native parser swallows unknown OSC sequences, so the marker never reaches the
         screen; this turns it into the client-side icon + info display. A
         small tail is kept in case a PTY write splits the marker in half.
         Matched bytes are consumed so the info never prints twice when the
@@ -745,16 +744,9 @@ class TerminalView(QWidget):
         self._style_cache[key] = style
         return style
 
-    def _line_at(self, fb: int, history) -> object | None:
-        screen_lines = self.emulator.lines
-        if fb < 0:
-            return None
-        if fb < screen_lines:
-            return self.emulator.buffer[screen_lines - 1 - fb]
-        index = fb - screen_lines
-        if 0 <= index < len(history):
-            return history[len(history) - 1 - index]
-        return None
+    def _line_at(self, fb: int, history=None) -> object | None:
+        """Line for a frame-buffer index; the native screen owns scrollback."""
+        return self.emulator.line_at_fb(fb)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
         painter = QPainter(self)
@@ -768,13 +760,12 @@ class TerminalView(QWidget):
 
         cell_w, cell_h = self._cell_w, self._cell_h
         rows, columns = self.emulator.lines, self.emulator.columns
-        history = list(self.emulator.history.top)
-        total = len(history) + rows
+        total = self.emulator.history_size + rows
         offset = min(self._scroll_offset, max(0, total - rows))
 
         for view_row in range(rows):
             fb = offset + rows - 1 - view_row
-            line = self._line_at(fb, history)
+            line = self._line_at(fb)
             if line is None:
                 continue
             y = PAD_Y + view_row * cell_h
@@ -794,9 +785,9 @@ class TerminalView(QWidget):
             if run_style is not None:
                 self._draw_run(painter, PAD_X + run_start * cell_w, y, run_text, run_style, cell_w, cell_h)
 
-        self._paint_selection(painter, history, rows, cell_w, cell_h, offset)
+        self._paint_selection(painter, rows, cell_w, cell_h, offset)
         self._paint_search(painter, rows, cell_w, cell_h, offset)
-        self._paint_preedit(painter, history, rows, cell_w, cell_h, offset)
+        self._paint_preedit(painter, rows, cell_w, cell_h, offset)
         if offset == 0:
             self._paint_cursor(painter, cell_w, cell_h)
         painter.end()
@@ -816,7 +807,7 @@ class TerminalView(QWidget):
         if strike:
             painter.drawLine(QPointF(x, y + self._ascent * 0.6), QPointF(x + cell_w * len(text), y + self._ascent * 0.6))
 
-    def _paint_selection(self, painter, history, rows, cell_w, cell_h, offset) -> None:
+    def _paint_selection(self, painter, rows, cell_w, cell_h, offset) -> None:
         if self._selection is None:
             return
         top_fb, top_column, bottom_fb, bottom_column = self._selection
@@ -836,7 +827,7 @@ class TerminalView(QWidget):
                 color,
             )
 
-    def _paint_preedit(self, painter, history, rows, cell_w, cell_h, offset) -> None:
+    def _paint_preedit(self, painter, rows, cell_w, cell_h, offset) -> None:
         if self._preedit == "" or offset != 0:
             return
         cursor = self.emulator.cursor
@@ -993,8 +984,8 @@ class TerminalView(QWidget):
         if self._sel_anchor is not None:
             self._sel_anchor = (self._sel_anchor[0] + delta, self._sel_anchor[1])
 
-    def _line_text(self, fb: int, history) -> str:
-        line = self._line_at(fb, history)
+    def _line_text(self, fb: int, history=None) -> str:
+        line = self._line_at(fb)
         if line is None:
             return ""
         return "".join(line[column].data for column in range(self.emulator.columns))
@@ -1004,10 +995,9 @@ class TerminalView(QWidget):
         if selection is None:
             return ""
         top_fb, top_column, bottom_fb, bottom_column = selection
-        history = list(self.emulator.history.top)
         rows = []
         for fb in range(top_fb, bottom_fb - 1, -1):
-            line = self._line_at(fb, history)
+            line = self._line_at(fb)
             if line is None:
                 rows.append("")
                 continue
@@ -1281,8 +1271,7 @@ class TerminalView(QWidget):
         cell = self._cell_at(event.position().toPoint())
         if cell is None:
             return
-        history = list(self.emulator.history.top)
-        text = self._line_text(cell[0], history)
+        text = self._line_text(cell[0])
         start = end = cell[1]
         while start > 0 and text[start - 1].isalnum():
             start -= 1
@@ -1327,8 +1316,7 @@ class TerminalView(QWidget):
 
     def _link_at(self, fb: int, column: int) -> str | None:
         """The URL or path at cell (fb, column), if any."""
-        history = list(self.emulator.history.top)
-        text = self._line_text(fb, history)
+        text = self._line_text(fb)
         if not text.strip():
             return None
         for match in self._LINK_RE.finditer(text):
@@ -1389,15 +1377,14 @@ class TerminalView(QWidget):
         menu.exec(self.mapToGlobal(point))
 
     def clear_scrollback(self) -> None:
-        self.emulator.history.top.clear()
-        self.emulator.history.bottom.clear()
+        self.emulator.clear_history()
         self._scroll_offset = 0
         self._sync_scrollbar()
         self.update()
 
     def reset_terminal(self) -> None:
         self.emulator.reset()
-        self.stream = pyte.ByteStream(self.emulator)
+        self.stream = ByteStream(self.emulator)
         self._selection = None
         self._scroll_offset = 0
         self._sync_scrollbar()
@@ -1405,10 +1392,9 @@ class TerminalView(QWidget):
 
     # -- search ----------------------------------------------------------
     def _iter_document_lines(self):
-        history = list(self.emulator.history.top)
-        total = len(history) + self.emulator.lines
+        total = self.emulator.history_size + self.emulator.lines
         for fb in range(total - 1, -1, -1):
-            line = self._line_at(fb, history)
+            line = self._line_at(fb)
             if line is None:
                 continue
             yield fb, "".join(line[column].data for column in range(self.emulator.columns))

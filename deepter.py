@@ -2,7 +2,7 @@
 """DeepTerminal — a native Qt terminal for PowerShell, Bash and any shell.
 
 This is the launcher. The application itself lives in the ``deepterminal``
-package (PTY backend, pyte-based emulator, terminal widget, window).
+package (C++ VT/PTY core, Python/Qt terminal widget and window).
 """
 
 from __future__ import annotations
@@ -49,14 +49,18 @@ def main(argv: list[str] | None = None) -> int:
     args, qt_args = build_parser().parse_known_args(argv)
 
     try:
-        import pyte  # noqa: F401
-    except ImportError:
+        from deepterminal import native
+
+        native.load_library()
+    except (ImportError, RuntimeError) as error:
+        print(f"DeepTerminal cannot start: {error}", file=sys.stderr)
+        return 1
+    if native.version() != APP_VERSION:
         print(
-            "DeepTerminal needs the 'pyte' package. Run ./install.sh or "
-            "pip install -r requirements.txt.",
+            f"warning: native core {native.version()} does not match "
+            f"DeepTerminal {APP_VERSION}; run ./build.sh to rebuild it.",
             file=sys.stderr,
         )
-        return 1
 
     from PyQt6.QtGui import QIcon
     from PyQt6.QtWidgets import QApplication

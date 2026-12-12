@@ -64,6 +64,15 @@ def mouse_event(
     return QMouseEvent(event_type, position, position, button, buttons, Qt.KeyboardModifier.NoModifier)
 
 
+def test_native_core() -> None:
+    from deepterminal import native
+    from deepterminal.config import APP_VERSION
+
+    check("version is 5.0.0", APP_VERSION == "5.0.0", APP_VERSION)
+    info = native.build_info()
+    check("native C++ core is loaded", "C++" in info and "5.0.0" in info, info)
+
+
 def test_emulator() -> None:
     screen, stream = make_emulator(20, 4, 100)
     stream.feed(b"main\r\n")
@@ -114,6 +123,36 @@ def test_emulator() -> None:
     check("resize reflows without losing text", document_text() == before, document_text())
     screen.resize(4, 14)
     check("growing re-joins wrapped lines", document_text() == before, document_text())
+
+    replies: list[bytes] = []
+    bells: list[int] = []
+    screen, stream = make_emulator(20, 4, 100)
+    screen.on_reply = replies.append
+    screen.on_bell = lambda: bells.append(1)
+    stream.feed(b"\x1b[6n\x07")
+    check("native DSR query is answered", replies == [b"\x1b[1;1R"], str(replies))
+    check("native bell hook fires", len(bells) == 1, str(len(bells)))
+
+
+def test_native_pty_exit(app: QApplication) -> None:
+    from deepterminal.ptyproc import PtyProcess
+
+    output: list[bytes] = []
+    codes: list[int] = []
+    pty = PtyProcess(
+        ("/bin/sh", "-c", "echo native-pty-exit; exit 3"),
+        os.path.expanduser("~"),
+        dict(os.environ),
+        24,
+        80,
+    )
+    pty.output.connect(output.append)
+    pty.exited.connect(codes.append)
+    pty.start()
+    check("native pty exits", wait_until(app, lambda: bool(codes), 5), str(codes))
+    check("native pty exit code reaches Python", codes == [3], str(codes))
+    check("native pty output drains before exit", b"native-pty-exit" in b"".join(output), repr(b"".join(output)))
+    pty.terminate()
 
 
 def test_key_encoding() -> None:
@@ -919,7 +958,9 @@ def test_paste_single_line(app: QApplication) -> None:
 
 def main() -> int:
     app = QApplication(sys.argv[:1])
+    test_native_core()
     test_emulator()
+    test_native_pty_exit(app)
     test_key_encoding()
     test_prompt_style()
     test_environment()

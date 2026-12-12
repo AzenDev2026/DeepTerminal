@@ -34,6 +34,13 @@ if ! python3 -c 'import venv' >/dev/null 2>&1; then
     exit 1
 fi
 
+echo "==> Native C++ core"
+if [[ ! -f "$DIR/native/CMakeLists.txt" ]]; then
+    echo "error: native/CMakeLists.txt is missing; this is not a complete checkout." >&2
+    exit 1
+fi
+bash "$DIR/build.sh"
+
 echo "==> Python environment"
 if [[ ! -d "$VENV" ]]; then
     python3 -m venv "$VENV"

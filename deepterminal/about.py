@@ -17,8 +17,8 @@ import subprocess
 from .art import ART_HEIGHT, ART_WIDTH, compose, icon_art_rows
 from .config import APP_NAME, APP_VERSION
 
-#: Invisible OSC marker the shell-side ``DTinfo`` function prints. pyte
-#: silently swallows unknown OSC sequences, so nothing of this reaches the
+#: Invisible OSC marker the shell-side ``DTinfo`` function prints. The native
+#: parser swallows unknown OSC sequences, so nothing of this reaches the
 #: screen; the terminal view catches it and renders the icon image instead.
 DTINFO_MARKER = b"\x1b]663;dtinfo\x07"
 
@@ -51,13 +51,13 @@ def _bash_version() -> str:
     return _shell_version("bash", ("--version",), r"GNU bash, version ([0-9]+(?:\.[0-9]+)+)")
 
 
-def _pyte_version() -> str:
+def _native_core_version() -> str:
     try:
-        from importlib.metadata import version
+        from .native import version
 
-        return version("pyte")
+        return version()
     except Exception:
-        return "unknown"
+        return "not built"
 
 
 def _versions_line() -> str:
@@ -68,7 +68,7 @@ def _versions_line() -> str:
     python_v = platform.python_version()
     return (
         f"Python {python_v} · Qt {QT_VERSION_STR}",
-        f"PyQt {PYQT_VERSION_STR} · pyte {_pyte_version()}",
+        f"PyQt {PYQT_VERSION_STR} · C++ core {_native_core_version()}",
     )
 
 

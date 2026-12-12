@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import platform
-from importlib.metadata import version as package_version
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer
@@ -930,9 +929,11 @@ class MainWindow(QMainWindow):
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QVBoxLayout
 
         try:
-            pyte_version = package_version("pyte")
+            from .native import version as native_version
+
+            core_version = native_version()
         except Exception:
-            pyte_version = "unknown"
+            core_version = "not built"
         from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
 
         theme = self.config.theme()
@@ -983,7 +984,7 @@ class MainWindow(QMainWindow):
         desc = QLabel(
             f"<span style='color:{theme['tab_fg']}'>"
             "A native Qt terminal for PowerShell, Bash and any shell.<br><br>"
-            f"Python {platform.python_version()} · Qt {QT_VERSION_STR} · PyQt {PYQT_VERSION_STR} · pyte {pyte_version}<br>"
+            f"Python {platform.python_version()} · Qt {QT_VERSION_STR} · PyQt {PYQT_VERSION_STR} · C++ core {core_version}<br>"
             f"Kernel {platform.release()} · {sessions} session(s)<br><br>"
             "Shortcuts: Ctrl+Shift+T new tab, Ctrl+W close, Ctrl+Tab switch, "
             "Ctrl+Shift+C/V copy/paste, Ctrl+Shift+A copy all output, "

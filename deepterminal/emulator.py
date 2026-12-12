@@ -1,433 +1,422 @@
-"""Terminal emulation on top of pyte.
+"""Terminal emulation backed by DeepTerminal's C++ native core.
 
-pyte implements the VT100/xterm command set (cursor addressing, scroll
-regions, 256-colour and true-colour SGR, character sets, ...), but it has no
-alternate screen, mouse reporting or application cursor keys. This module
-adds those pieces so full-screen programs (vim, less, htop, tmux) behave like
-they do in a real terminal.
+This module keeps the small Python-facing surface the Qt view expects
+(``TerminalScreen`` cells, scrollback, modes, cursor, ...) but all parsing
+and screen state live in ``libdeepterminal_core``.  ``pyte`` is no longer
+used.
 """
 
 from __future__ import annotations
 
-import copy
-from collections import defaultdict, deque
-from typing import Callable
+import ctypes
+from collections import namedtuple
+from typing import Callable, Iterator
 
-import pyte
-from pyte.screens import HistoryScreen, Margins, Screen, StaticDefaultDict
-from wcwidth import wcwidth
+from . import native as _native
+
+#: pyte-compatible cell object (the view paints these).
+Cell = namedtuple(
+    "Cell",
+    "data width fg bg bold italics underscore strikethrough reverse blink dim hidden",
+)
+Cursor = namedtuple("Cursor", "x y hidden")
+
+_ANSI_NAMES = ("black", "red", "green", "brown", "blue", "magenta", "cyan", "white")
+_CUBE_COMPONENTS = (0, 95, 135, 175, 215, 255)
 
 
-class TerminalScreen(HistoryScreen):
-    """A pyte screen with the xterm features pyte leaves out."""
+def _ansi_rgb(index: int) -> tuple[int, int, int]:
+    """xterm 256-colour palette entry 16..255 as RGB."""
+    if 16 <= index <= 231:
+        value = index - 16
+        return (
+            _CUBE_COMPONENTS[value // 36],
+            _CUBE_COMPONENTS[(value % 36) // 6],
+            _CUBE_COMPONENTS[value % 6],
+        )
+    if index >= 232:
+        level = 8 + (index - 232) * 10
+        return level, level, level
+    return 0, 0, 0
+
+
+def _color_name(kind: int, value: int) -> str:
+    if kind == _native.DT_COLOR_DEFAULT:
+        return "default"
+    if kind == _native.DT_COLOR_ANSI:
+        if 0 <= value < 8:
+            return _ANSI_NAMES[value]
+        if 8 <= value < 16:
+            return "bright" + _ANSI_NAMES[value - 8]
+        red, green, blue = _ansi_rgb(value)
+        return f"{red:02x}{green:02x}{blue:02x}"
+    return f"{value & 0xFFFFFF:06x}"
+
+
+class Line(list):
+    """One row of cells; pyte's sparse line exposed as a list + values()."""
+
+    def values(self) -> Iterator[Cell]:
+        return iter(self)
+
+    def items(self):  # noqa: ANN201 - pyte compatibility helper
+        return enumerate(self)
+
+
+def _decode_cell(raw) -> Cell:
+    length = min(raw.length, _native.CELL_DATA_SIZE)
+    text = bytes(raw.data[:length]).decode("utf-8", "replace")
+    flags = raw.flags
+    return Cell(
+        text,
+        raw.width,
+        _color_name(raw.fg_kind, raw.fg),
+        _color_name(raw.bg_kind, raw.bg),
+        bool(flags & _native.DT_FLAG_BOLD),
+        bool(flags & _native.DT_FLAG_ITALIC),
+        bool(flags & _native.DT_FLAG_UNDERLINE),
+        bool(flags & _native.DT_FLAG_STRIKE),
+        bool(flags & _native.DT_FLAG_REVERSE),
+        bool(flags & _native.DT_FLAG_BLINK),
+        bool(flags & _native.DT_FLAG_DIM),
+        bool(flags & _native.DT_FLAG_HIDDEN),
+    )
+
+
+class _BufferProxy:
+    """pyte-like ``screen.buffer``: row index -> Line."""
+
+    def __init__(self, screen: "TerminalScreen") -> None:
+        self._screen = screen
+
+    def __getitem__(self, row):
+        if isinstance(row, slice):
+            indices = range(*row.indices(self._screen.lines))
+            return [self._screen.row_cells(index) for index in indices]
+        if row < 0:
+            row += self._screen.lines
+        return self._screen.row_cells(row)
+
+    def __iter__(self) -> Iterator[Line]:
+        return self.values()
+
+    def values(self) -> Iterator[Line]:
+        for row in range(self._screen.lines):
+            yield self._screen.row_cells(row)
+
+    def items(self):
+        for row in range(self._screen.lines):
+            yield row, self._screen.row_cells(row)
+
+    def __len__(self) -> int:
+        return self._screen.lines
+
+    def get(self, row: int, default=None):
+        if 0 <= row < self._screen.lines:
+            return self._screen.row_cells(row)
+        return default
+
+
+class _HistoryTop:
+    """Oldest-first scrollback list exposed by ``screen.history.top``."""
+
+    def __init__(self, screen: "TerminalScreen") -> None:
+        self._screen = screen
+
+    def __len__(self) -> int:
+        return self._screen.history_size
+
+    def __getitem__(self, index):
+        size = self._screen.history_size
+        if isinstance(index, slice):
+            return [self._screen.history_cells(i) for i in range(*index.indices(size))]
+        if index < 0:
+            index += size
+        return self._screen.history_cells(index)
+
+    def __iter__(self) -> Iterator[Line]:
+        for index in range(self._screen.history_size):
+            yield self._screen.history_cells(index)
+
+    def clear(self) -> None:
+        self._screen.clear_history()
+
+
+class _HistoryBottom:
+    """Kept for pyte API compatibility; DeepTerminal has no bottom history."""
+
+    def __len__(self) -> int:
+        return 0
+
+    def __iter__(self) -> Iterator[Line]:
+        return iter(())
+
+    def clear(self) -> None:
+        return None
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class _HistoryProxy:
+    def __init__(self, screen: "TerminalScreen") -> None:
+        self.top = _HistoryTop(screen)
+        self.bottom = _HistoryBottom()
+
+    @property
+    def size(self) -> int:
+        return len(self.top)
+
+    @property
+    def position(self) -> int:
+        return self.size
+
+
+class ByteStream:
+    """Feeds raw PTY bytes into the native screen."""
+
+    def __init__(self, screen: "TerminalScreen") -> None:
+        self.screen = screen
+
+    def feed(self, data: bytes | bytearray | memoryview | str) -> None:
+        if isinstance(data, str):
+            data = data.encode("utf-8", "replace")
+        else:
+            data = bytes(data)
+        self.screen.feed(data)
+
+
+class TerminalScreen:
+    """Cell grid + scrollback in C++; this class is the Python adapter."""
 
     def __init__(self, columns: int, lines: int, history: int = 5000) -> None:
-        super().__init__(columns, lines, history=history)
-        self.title = ""
-        self._alt_mode = False
-        self._saved: tuple | None = None
-        self._pending_resize: tuple[int, int] | None = None
-        # xterm modes that pyte does not track itself.
-        self.app_cursor = False
-        self.mouse_mode = 0  # 0 off, 1000 click, 1002 drag, 1003 any motion
-        self.mouse_sgr = False
-        self.bracketed_paste = False
-        self.focus_events = False
-        #: Counts lines pushed into scrollback; the view uses it to keep a
-        #: scrolled-back viewport anchored while new output arrives.
-        self.scroll_count = 0
+        self._lib = _native.lib()
+        self._handle = self._lib.dt_screen_new(
+            max(2, int(columns)), max(1, int(lines)), max(0, int(history))
+        )
+        if not self._handle:
+            raise RuntimeError("could not allocate the native terminal screen")
+        self._generation = -1
+        self._screen_cache: dict[int, Line] = {}
+        self._history_cache: dict[int, Line] = {}
+        self._buffer = _BufferProxy(self)
+        self._history = _HistoryProxy(self)
         #: Hooks installed by the terminal widget.
         self.on_bell: Callable[[], None] | None = None
         self.on_reply: Callable[[bytes], None] | None = None
-        #: Line objects (by id) that continue the line above them via a soft
-        #: wrap. Used to rejoin wrapped lines when the grid is reflowed.
-        self._wrapped_lines: set[int] = set()
-        self._in_draw = 0
 
-    # -- pyte hooks ------------------------------------------------------
-    def bell(self, *args: object) -> None:
-        if self.on_bell is not None:
-            self.on_bell()
+    # -- lifecycle -------------------------------------------------------
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dt_screen_free(self._handle)
+            self._handle = None
 
-    def draw(self, data: str) -> None:
-        """Track soft wraps: ``linefeed`` called while drawing is a wrap."""
-        self._in_draw += 1
+    def __del__(self) -> None:  # pragma: no cover - defensive
         try:
-            super().draw(data)
-        finally:
-            self._in_draw -= 1
+            handle = getattr(self, "_handle", None)
+            if handle:
+                self._lib.dt_screen_free(handle)
+                self._handle = None
+        except Exception:
+            pass
 
-    def linefeed(self) -> None:
-        soft = self._in_draw > 0
-        super().linefeed()
-        if soft:
-            # The row now under the cursor continues the wrapped line above.
-            self._wrapped_lines.add(id(self.buffer[self.cursor.y]))
-
-    def write_process_input(self, data: str) -> None:
-        """Answer terminal queries (cursor position, device attributes)."""
-        if self.on_reply is not None:
-            self.on_reply(data.encode("utf-8", "replace"))
-
-    def set_title(self, param: str) -> None:
-        self.title = param
-
-    # -- alternate screen ------------------------------------------------
-    def _blank_buffer(self):
-        return defaultdict(lambda: StaticDefaultDict(self.default_char))
-
-    def _enter_alt(self, clear: bool) -> None:
-        if not self._alt_mode:
-            self._saved = (self.buffer, copy.copy(self.cursor), self.margins, self.lines, self.columns)
-            self._alt_mode = True
-            self.buffer = self._blank_buffer()
-            self.cursor_position(0, 0)
-            self.margins = None
-        elif clear:
-            self.buffer.clear()
-            self.cursor_position(0, 0)
-            self.margins = None
-
-    def _exit_alt(self) -> None:
-        if not self._alt_mode or self._saved is None:
+    # -- feeding ---------------------------------------------------------
+    def feed(self, data: bytes) -> None:
+        if not data or not self._handle:
             return
-        buffer, cursor, margins, saved_lines, saved_columns = self._saved
-        self.buffer = buffer
-        self.cursor = cursor
-        self.margins = margins
-        self._alt_mode = False
-        self._saved = None
-        # The main buffer was saved at its old grid size; reflow it to the
-        # size the terminal has now (it may have changed while a full-screen
-        # program was active), then apply any resize deferred in alt mode.
-        current_lines, current_columns = self.lines, self.columns
-        self.lines, self.columns = saved_lines, saved_columns
-        if (saved_lines, saved_columns) != (current_lines, current_columns):
-            self._reflow(current_lines, current_columns)
-        if self._pending_resize is not None:
-            pending_lines, pending_columns = self._pending_resize
-            self._pending_resize = None
-            if (pending_lines, pending_columns) != (self.lines, self.columns):
-                self._reflow(pending_lines, pending_columns)
+        self._lib.dt_screen_feed(self._handle, data, len(data))
+        self._invalidate()
+        self._drain_events()
 
-    def resize(self, lines: int | None = None, columns: int | None = None) -> None:
-        lines = self.lines if lines is None else max(1, int(lines))
-        columns = self.columns if columns is None else max(1, int(columns))
-        if self._alt_mode:
-            # A full-screen program owns the display and redraws itself when
-            # it receives SIGWINCH; only the grid needs updating now. The
-            # main buffer is reflowed once the alternate screen is left.
-            self._pending_resize = (lines, columns)
-            super().resize(lines, columns)
+    def _invalidate(self) -> None:
+        self._generation = -1
+        self._screen_cache.clear()
+        self._history_cache.clear()
+
+    def _refresh_generation(self) -> None:
+        if not self._handle:
             return
-        if (lines, columns) == (self.lines, self.columns):
-            return
-        self._reflow(lines, columns)
+        generation = self._lib.dt_screen_generation(self._handle)
+        if generation != self._generation:
+            self._generation = generation
+            self._screen_cache.clear()
+            self._history_cache.clear()
 
-    # -- reflow ----------------------------------------------------------
-    def _reflow(self, new_lines: int, new_columns: int) -> None:
-        """Reflow scrollback and screen into a new grid without losing text.
+    def _drain_events(self) -> None:
+        bells = self._lib.dt_screen_take_bell(self._handle)
+        for _ in range(bells):
+            if self.on_bell is not None:
+                try:
+                    self.on_bell()
+                except Exception:
+                    pass
+        buffer = ctypes.create_string_buffer(4096)
+        for _ in range(64):
+            length = self._lib.dt_screen_take_reply(self._handle, buffer, len(buffer))
+            if length <= 0:
+                break
+            if self.on_reply is not None:
+                try:
+                    self.on_reply(bytes(buffer.raw[:length]))
+                except Exception:
+                    pass
+            if length < len(buffer) - 1:
+                break
 
-        pyte's own ``resize`` clips lines at the right edge and drops screen
-        rows at the top, which visibly destroys text when the window changes
-        size. This rebuilds the content at the new width instead, re-joining
-        lines that were only split by a soft wrap.
-        """
-        old_lines, old_columns = self.lines, self.columns
-        new_lines = max(1, int(new_lines))
-        new_columns = max(2, int(new_columns))
+    # -- geometry --------------------------------------------------------
+    @property
+    def lines(self) -> int:
+        return self._lib.dt_screen_rows(self._handle) if self._handle else 0
 
-        # 1. Gather the whole document: scrollback (oldest first), then the
-        #    visible rows (top to bottom), each as a dense cell list, plus a
-        #    flag saying whether it continues the line above it.
-        rows: list[list[object]] = []
-        continuation: list[bool] = []
-        for line in self.history.top:
-            rows.append([line[x] for x in range(old_columns)])
-            continuation.append(id(line) in self._wrapped_lines)
-        for y in range(old_lines):
-            line = self.buffer[y]
-            rows.append([line[x] for x in range(old_columns)])
-            continuation.append(id(line) in self._wrapped_lines)
+    @property
+    def columns(self) -> int:
+        return self._lib.dt_screen_columns(self._handle) if self._handle else 0
 
-        # 2. Re-join soft-wrapped lines into logical lines, then re-wrap each
-        #    logical line to the new width.
-        pairs: list[tuple[list[object], bool]] = []
-        current: list[object] = []
-        for cells, cont in zip(rows, continuation):
-            if cont and current:
-                current.extend(cells)
-            else:
-                if current:
-                    self._append_reflowed(pairs, self._reflow_line(current, new_columns))
-                current = list(cells)
-        if current:
-            self._append_reflowed(pairs, self._reflow_line(current, new_columns))
+    @property
+    def history_size(self) -> int:
+        return self._lib.dt_screen_history_size(self._handle) if self._handle else 0
 
-        # 3. Split back: the newest `new_lines` rows become the screen, the
-        #    rest become scrollback (bounded by the history capacity).
-        if len(pairs) <= new_lines:
-            history_pairs: list[tuple[list[object], bool]] = []
-            screen_pairs = pairs
-        else:
-            history_pairs = pairs[:-new_lines]
-            screen_pairs = pairs[-new_lines:]
-        if len(screen_pairs) < new_lines:
-            # Pad below the content (like real terminals when the window
-            # grows): the prompt stays where it is instead of sinking down.
-            screen_pairs = screen_pairs + [([], False) for _ in range(new_lines - len(screen_pairs))]
+    @property
+    def history(self) -> _HistoryProxy:
+        return self._history
 
-        # 4. Rebuild history and screen, and re-derive the wrap flags so a
-        #    later reflow can rejoin lines again.
-        self._wrapped_lines = set()
-        history_lines = []
-        for cells, cont in history_pairs:
-            line = self._make_line(cells)
-            history_lines.append(line)
-            if cont:
-                self._wrapped_lines.add(id(line))
-        self.history = self.history._replace(
-            top=deque(history_lines, maxlen=self.history.top.maxlen),
-            bottom=deque(maxlen=self.history.bottom.maxlen),
-            position=self.history.size,
-        )
+    @property
+    def buffer(self) -> _BufferProxy:
+        return self._buffer
 
-        self.buffer = defaultdict(lambda: StaticDefaultDict(self.default_char))
-        for y, (cells, cont) in enumerate(screen_pairs):
-            line = self._make_line(cells)
-            self.buffer[y] = line
-            if cont:
-                self._wrapped_lines.add(id(line))
-
-        self.lines, self.columns = new_lines, new_columns
-        self.margins = None
-        self.dirty = set(range(new_lines))
-        self._cursor_after_reflow()
-
-    @staticmethod
-    def _append_reflowed(pairs: list[tuple[list[object], bool]], visual_lines: list[list[object]]) -> None:
-        """Append one logical line's visual lines; all but the first continue it."""
-        for idx, cells in enumerate(visual_lines):
-            pairs.append((cells, idx > 0))
-
-    def _make_line(self, cells: list[object]) -> StaticDefaultDict:
-        """Pack a dense cell list into the sparse line type pyte expects."""
-        line = StaticDefaultDict(self.default_char)
-        for x, cell in enumerate(cells):
-            line[x] = cell
+    # -- cells -----------------------------------------------------------
+    def row_cells(self, row: int) -> Line:
+        self._refresh_generation()
+        cached = self._screen_cache.get(row)
+        if cached is not None:
+            return cached
+        line = Line()
+        if self._handle and 0 <= row < self.lines:
+            pointer = self._lib.dt_screen_screen_row(self._handle, row)
+            if pointer:
+                for column in range(self.columns):
+                    line.append(_decode_cell(pointer[column]))
+        self._screen_cache[row] = line
         return line
 
-    @staticmethod
-    def _cell_is_blank(cell: object) -> bool:
-        if cell.data not in ("", " "):
-            return False
-        return (
-            cell.fg == "default"
-            and cell.bg == "default"
-            and not cell.bold
-            and not cell.italics
-            and not cell.underscore
-            and not cell.strikethrough
-            and not cell.reverse
-        )
+    def history_cells(self, index: int) -> Line:
+        self._refresh_generation()
+        cached = self._history_cache.get(index)
+        if cached is not None:
+            return cached
+        line = Line()
+        if self._handle and 0 <= index < self.history_size:
+            pointer = self._lib.dt_screen_history_row(self._handle, index)
+            if pointer:
+                for column in range(self.columns):
+                    line.append(_decode_cell(pointer[column]))
+        self._history_cache[index] = line
+        return line
 
-    def _trim_line(self, cells: list[object]) -> list[object]:
-        end = len(cells)
-        while end > 0 and self._cell_is_blank(cells[end - 1]):
-            end -= 1
-        # Keep the stub cell of a trailing width-2 glyph so the glyph still
-        # occupies both columns after reflow.
-        if 0 < end < len(cells):
-            if wcwidth(cells[end - 1].data) == 2 and cells[end].data == "":
-                end += 1
-        return cells[:end]
+    def cell(self, row: int, column: int) -> Cell:
+        return self.row_cells(row)[column]
 
-    def _reflow_line(self, cells: list[object], new_columns: int) -> list[list[object]]:
-        """Re-wrap one logical line (dense cells) to ``new_columns`` width."""
-        cells = self._trim_line(cells)
-        if not cells:
-            return [[]]
+    def line_at_fb(self, fb: int) -> Line | None:
+        """Line for a frame-buffer index (0 = bottom screen row)."""
+        rows = self.lines
+        if fb < 0:
+            return None
+        if fb < rows:
+            return self.row_cells(rows - 1 - fb)
+        index = fb - rows
+        history_size = self.history_size
+        if 0 <= index < history_size:
+            return self.history_cells(history_size - 1 - index)
+        return None
 
-        lines: list[list[object]] = []
-        current: list[object] = []
-        width = 0
-        i = 0
-        count = len(cells)
-        while i < count:
-            cell = cells[i]
-            if cell.data == "":
-                # Stub cell of a width-2 glyph: never starts a line on its
-                # own, it always travels with the glyph before it.
-                if current:
-                    current.append(cell)
-                i += 1
-                continue
-            char_width = wcwidth(cell.data)
-            if char_width <= 0:
-                char_width = 0
-            if char_width > 0 and width + char_width > new_columns and current:
-                lines.append(current)
-                current = []
-                width = 0
-            current.append(cell)
-            width += char_width
-            i += 1
-            if char_width == 2:
-                # A width-2 glyph occupies two cells: keep the trailing stub
-                # with it so the glyph is never split across a line break.
-                if i < count and cells[i].data == "":
-                    current.append(cells[i])
-                    i += 1
-                else:
-                    current.append(cell._replace(data=""))
-        if current or not lines:
-            lines.append(current)
-        return lines
+    def text_of_row(self, row: int) -> str:
+        return "".join(cell.data for cell in self.row_cells(row))
 
-    def _content_length(self, y: int) -> int:
-        """Number of cells up to the last non-blank one in a screen row."""
-        length = 0
-        for x in range(self.columns):
-            if not self._cell_is_blank(self.buffer[y][x]):
-                length = x + 1
-        return length
+    # -- state -----------------------------------------------------------
+    @property
+    def title(self) -> str:
+        if not self._handle:
+            return ""
+        raw = self._lib.dt_screen_title(self._handle)
+        return raw.decode("utf-8", "replace") if raw else ""
 
-    def _cursor_after_reflow(self) -> None:
-        """Place the cursor at the end of the last row that has content."""
-        last_y = self.lines - 1
-        last_x = 0
-        for y in range(self.lines - 1, -1, -1):
-            length = self._content_length(y)
-            if length > 0:
-                last_y = y
-                last_x = min(length, self.columns - 1)
-                break
-        self.cursor.x = last_x
-        self.cursor.y = last_y
-        self.cursor.hidden = False
+    @property
+    def cursor(self) -> Cursor:
+        x = ctypes.c_int(0)
+        y = ctypes.c_int(0)
+        hidden = ctypes.c_int(0)
+        self._lib.dt_screen_cursor(self._handle, ctypes.byref(x), ctypes.byref(y), ctypes.byref(hidden))
+        return Cursor(x.value, y.value, bool(hidden.value))
 
-    def index(self) -> None:
-        """Scroll up; never put alternate-screen lines into scrollback."""
-        if self._alt_mode:
-            Screen.index(self)
-            return
-        top, bottom = self.margins or Margins(0, self.lines - 1)
-        if self.cursor.y == bottom:
-            self.scroll_count += 1
-        super().index()
-
-    def reverse_index(self) -> None:
-        if self._alt_mode:
-            Screen.reverse_index(self)
-            return
-        super().reverse_index()
-
-    # -- xterm modes -----------------------------------------------------
-    def set_mode(self, *modes: int, **kwargs: bool) -> None:
-        if kwargs.get("private"):
-            codes = set(modes)
-            if 1 in codes:
-                self.app_cursor = True
-            if 2004 in codes:
-                self.bracketed_paste = True
-            if 1004 in codes:
-                self.focus_events = True
-            if 1006 in codes:
-                self.mouse_sgr = True
-            for code in (1003, 1002, 1000):
-                if code in codes:
-                    self.mouse_mode = code
-                    break
-            if codes & {47, 1047, 1049}:
-                self._enter_alt(clear=1049 in codes)
-        super().set_mode(*modes, **kwargs)
-
-    def reset_mode(self, *modes: int, **kwargs: bool) -> None:
-        if kwargs.get("private"):
-            codes = set(modes)
-            if 1 in codes:
-                self.app_cursor = False
-            if 2004 in codes:
-                self.bracketed_paste = False
-            if 1004 in codes:
-                self.focus_events = False
-            if 1006 in codes:
-                self.mouse_sgr = False
-            if codes & {1000, 1002, 1003} and self.mouse_mode in codes:
-                self.mouse_mode = 0
-            if codes & {47, 1047, 1049}:
-                self._exit_alt()
-        super().reset_mode(*modes, **kwargs)
-
-    def reset(self) -> None:
-        # A reset discards both buffers: never leave the alternate screen's
-        # contents behind as the new main buffer.
-        self._alt_mode = False
-        self._saved = None
-        self._pending_resize = None
-        self.buffer = self._blank_buffer()
-        super().reset()
-        self.title = ""
-        self.app_cursor = False
-        self.mouse_mode = 0
-        self.mouse_sgr = False
-        self.bracketed_paste = False
-        self.focus_events = False
-        self.scroll_count = 0
-        self._wrapped_lines = set()
-        self._in_draw = 0
+    @property
+    def scroll_count(self) -> int:
+        return self._lib.dt_screen_scroll_count(self._handle) if self._handle else 0
 
     @property
     def alt_screen(self) -> bool:
-        """Whether a full-screen program currently owns the display."""
-        return self._alt_mode
+        return bool(self._lib.dt_screen_alt(self._handle)) if self._handle else False
 
-    # -- rendering helpers ----------------------------------------------
-    def cell(self, row: int, column: int) -> object:
-        """Return one cell's ``Char``, including blank cells."""
-        return self.buffer[row][column]
+    @property
+    def app_cursor(self) -> bool:
+        return bool(self._lib.dt_screen_app_cursor(self._handle)) if self._handle else False
 
-    def row_cells(self, row: int) -> list[object]:
-        return [self.buffer[row][column] for column in range(self.columns)]
+    @property
+    def mouse_mode(self) -> int:
+        return self._lib.dt_screen_mouse_mode(self._handle) if self._handle else 0
 
-    def text_of_row(self, row: int) -> str:
-        return "".join(self.buffer[row][column].data for column in range(self.columns))
+    @property
+    def mouse_sgr(self) -> bool:
+        return bool(self._lib.dt_screen_mouse_sgr(self._handle)) if self._handle else False
+
+    @property
+    def bracketed_paste(self) -> bool:
+        return bool(self._lib.dt_screen_bracketed_paste(self._handle)) if self._handle else False
+
+    @property
+    def focus_events(self) -> bool:
+        return bool(self._lib.dt_screen_focus_events(self._handle)) if self._handle else False
+
+    # -- operations ------------------------------------------------------
+    def resize(self, lines: int | None = None, columns: int | None = None) -> None:
+        new_lines = self.lines if lines is None else max(1, int(lines))
+        new_columns = self.columns if columns is None else max(2, int(columns))
+        if self._handle and (new_lines, new_columns) != (self.lines, self.columns):
+            self._lib.dt_screen_resize(self._handle, new_lines, new_columns)
+            self._invalidate()
+
+    def reset(self) -> None:
+        if self._handle:
+            self._lib.dt_screen_reset(self._handle)
+            self._invalidate()
+
+    def clear_history(self) -> None:
+        if self._handle:
+            self._lib.dt_screen_clear_history(self._handle)
+            self._invalidate()
 
     def delete_top_lines(self, count: int) -> int:
-        """Drop the oldest ``count`` lines of the document.
-
-        Scrollback lines go first; if more are needed, the top rows of the
-        screen are deleted and the rest shifted up with blank rows at the
-        bottom (the cursor lands bottom-left). Used by the fun ``codeout``
-        flood so its output never piles up forever. Returns the number of
-        lines actually removed.
-        """
-        count = max(0, int(count))
-        if count == 0:
+        if not self._handle:
             return 0
-        removed = 0
-        history = self.history.top
-        take = min(count, len(history))
-        for _ in range(take):
-            history.popleft()
-        removed += take
-        remaining = count - take
-        rows = self.lines
-        if remaining > 0 and rows > 1:
-            shift = min(remaining, rows - 1)
-            for y in range(shift, rows):
-                self.buffer[y - shift] = self.buffer[y]
-            for y in range(rows - shift, rows):
-                self.buffer.pop(y, None)
-            removed += shift
-            self.cursor.x = 0
-            self.cursor.y = rows - 1
-            self.cursor.hidden = False
-            self.dirty = set(range(rows))
+        removed = self._lib.dt_screen_delete_top_lines(self._handle, max(0, int(count)))
+        self._invalidate()
         return removed
 
+    def set_mode(self, *modes: int, private: bool = False) -> None:
+        if not self._handle:
+            return
+        for mode in modes:
+            self._lib.dt_screen_set_mode(self._handle, int(mode), 1)
+        self._invalidate()
 
-def make_emulator(columns: int, lines: int, history: int) -> tuple[TerminalScreen, pyte.ByteStream]:
-    """Create a screen plus the byte stream that feeds it."""
+    def reset_mode(self, *modes: int, private: bool = False) -> None:
+        if not self._handle:
+            return
+        for mode in modes:
+            self._lib.dt_screen_set_mode(self._handle, int(mode), 0)
+        self._invalidate()
+
+
+def make_emulator(columns: int, lines: int, history: int) -> tuple[TerminalScreen, ByteStream]:
+    """Create a native screen plus the byte stream that feeds it."""
     screen = TerminalScreen(columns, lines, history=history)
-    return screen, pyte.ByteStream(screen)
+    return screen, ByteStream(screen)

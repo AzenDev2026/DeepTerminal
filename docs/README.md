@@ -5,6 +5,8 @@ Every release and what changed in it. The main project page lives in
 
 ## Contents
 
+- [5.0.x](#50x)
+  - [5.0.0](#500--2026-12-13)
 - [3.0.x](#30x)
   - [3.0.0](#300--2026-12-01)
 - [2.8.x](#28x)
@@ -25,6 +27,45 @@ Every release and what changed in it. The main project page lives in
 - [2.1](#21)
 - [Beta 2 and Beta 1](#beta-2-and-beta-1)
 - [Screenshots](#screenshots)
+
+## 5.0.x
+
+### 5.0.0 — 2026-12-13
+
+The **native-core** release: the first stage of moving DeepTerminal's main
+implementation from Python to C++20. The Qt user interface and the shell /
+prompt / `codeout` integration stay in Python; the terminal engine and the
+PTY process are now native.
+
+- **New C++20 screen engine** (`native/src/terminal.cpp`) — written from
+  scratch, no pyte: UTF-8 decoding, CSI/ESC/OSC parsing, cursor addressing,
+  scroll regions, alternate screen (47/1047/1049), origin mode, DEC special
+  graphics, insert/delete, tab stops, 16/256/true-colour SGR, title reporting,
+  bell and DSR/DA replies.
+- **Native scrollback and reflow** — soft-wrap tracking, bounded scrollback,
+  wide-cell handling and re-wrapping on resize are implemented in the core.
+  Growing the window pads below the content instead of sinking the prompt;
+  shrinking it removes padding before pushing text into history.
+- **Native PTY** (`native/src/pty_process.cpp`) — `forkpty`, `execvpe`,
+  a reader thread, a bounded output queue, `TIOCSWINSZ`, process-group
+  `SIGHUP`/`SIGKILL` and `waitpid` reaping. Python only drains bytes and
+  emits the Qt signals.
+- **C ABI + ctypes bridge** — `native/include/deepterminal_core.h` is a stable
+  C interface; `deepterminal/native.py` wraps it with `ctypes`. No Python
+  extension module, no pybind11, no extra runtime dependency.
+- **Python adapter keeps the old surface** — `TerminalScreen` still exposes
+  `buffer`, `history`, `cursor`, cells and modes, so the 1500-line Qt view
+  keeps working with only small paint/scrollback adjustments.
+- **Build and tests** — `build.sh` builds the shared library, copies it next
+  to the package, runs CTest (`native/tests/core_test.cpp`) and works from
+  `install.sh` too. The existing headless smoke suite still drives a real
+  bash on a PTY and passes.
+- **Version 5.0.0** — `APP_VERSION`, DTinfo, the About dialog and
+  `--version` now report 5.0.0 and show the C++ core version instead of pyte.
+
+This is deliberately a partial rewrite: the UI, settings, prompt designer,
+session restore and shell integration remain Python for now — the terminal
+data path (PTY → parser → screen → cells) is what moved.
 
 ## 3.0.x
 
@@ -190,9 +231,10 @@ sessions and making the tabs work together.
 ## Beta 2 and Beta 1
 
 Beta 2 rewrote the terminal core: Beta 1 piped `pwsh` through `QProcess`;
-Beta 2 runs the shell on a real PTY and renders it with
-[pyte](https://github.com/selectel/pyte), so full-screen programs, job
-control, colours and window resizing behave like a normal terminal.
+Beta 2 runs the shell on a real PTY and rendered it with pyte (5.0.0 replaced
+that Python engine with the native C++ core described above). Full-screen
+programs, job control, colours and window resizing behave like a normal
+terminal.
 
 ## Screenshots
 
