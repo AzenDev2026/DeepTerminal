@@ -31,4 +31,9 @@ if command -v ctest >/dev/null 2>&1; then
     ctest --test-dir "$BUILD" --output-on-failure
 fi
 
-echo "==> Done. Run: .venv/bin/python deepter.py"
+if [[ -x "$BUILD/deepterminal-qt" ]]; then
+    echo "==> Qt6 frontend: $BUILD/deepterminal-qt"
+    echo "==> Done. Run: .venv/bin/python deepter.py (execs the Qt6 app)"
+else
+    echo "==> Core built. Qt6 Widgets was not found; deepter.py falls back to Python."
+fi

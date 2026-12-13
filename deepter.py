@@ -2,12 +2,15 @@
 """DeepTerminal — a native Qt terminal for PowerShell, Bash and any shell.
 
 This is the launcher. The application itself lives in the ``deepterminal``
-package (C++ VT/PTY core, Python/Qt terminal widget and window).
+package. The primary window is the C++ Qt6 application in build/native/
+deepterminal-qt; this launcher execs it. Pass --legacy to run the old Python
+PyQt6 window instead.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 try:
@@ -19,6 +22,18 @@ except ImportError as error:  # PyQt6 or the package itself is missing.
         file=sys.stderr,
     )
     raise SystemExit(1)
+
+
+def qt_binary():
+    """Path to the native Qt6 frontend, or None when it has not been built."""
+    override = os.environ.get("DEEPTERMINAL_QT", "").strip()
+    if override:
+        return override if os.path.isfile(override) else None
+    root = program_dir()
+    for candidate in (root / "build" / "native" / "deepterminal-qt", root / "deepterminal-qt"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,11 +57,32 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="Start directory for the first tab (default: home, or the saved setting)",
     )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Run the old Python/PyQt6 window instead of the C++ Qt6 frontend",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args, qt_args = build_parser().parse_known_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--legacy" not in raw and "--help" not in raw and "-h" not in raw:
+        binary = qt_binary()
+        if binary:
+            environment = os.environ.copy()
+            environment["DEEPTERMINAL_ROOT"] = str(program_dir())
+            environment["DEEPTERMINAL_PYTHON"] = sys.executable
+            try:
+                os.execve(binary, [binary, *raw], environment)
+            except OSError as error:
+                print(f"warning: cannot start the Qt6 frontend ({error}); "
+                      "falling back to the Python window.", file=sys.stderr)
+        else:
+            print("note: the C++ Qt6 frontend is not built; running the legacy "
+                  "Python window. Run ./build.sh to build it.", file=sys.stderr)
+
+    args, qt_args = build_parser().parse_known_args(raw)
 
     try:
         from deepterminal import native

@@ -34,7 +34,11 @@ if ! python3 -c 'import venv' >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "==> Native C++ core"
+echo "==> Native C++ core + Qt6 window"
+if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists Qt6Widgets 2>/dev/null; then
+    echo "warning: Qt6 development packages were not found; the Python fallback will be used." >&2
+    echo "         Arch: qt6-base  Fedora: qt6-qtbase-devel  Debian: qt6-base-dev" >&2
+fi
 if [[ ! -f "$DIR/native/CMakeLists.txt" ]]; then
     echo "error: native/CMakeLists.txt is missing; this is not a complete checkout." >&2
     exit 1

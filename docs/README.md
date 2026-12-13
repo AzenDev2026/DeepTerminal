@@ -5,6 +5,8 @@ Every release and what changed in it. The main project page lives in
 
 ## Contents
 
+- [6.0.x](#60x)
+  - [6.0.0](#600--2026-12-13)
 - [5.0.x](#50x)
   - [5.0.0](#500--2026-12-13)
 - [3.0.x](#30x)
@@ -27,6 +29,47 @@ Every release and what changed in it. The main project page lives in
 - [2.1](#21)
 - [Beta 2 and Beta 1](#beta-2-and-beta-1)
 - [Screenshots](#screenshots)
+
+## 6.0.x
+
+### 6.0.0 — 2026-12-13
+
+The **native-window** release: DeepTerminal's GUI moved from PyQt6 to a C++
+Qt6 application, completing most of the C++ migration started in 5.0.0.
+Python remains the shell-integration helper and the legacy fallback UI.
+
+- **C++ Qt6 window** (`native/qt/`) — QMainWindow with tabs, split panes,
+  menus, status bar, settings dialog, find bar, immersive fullscreen and
+  session restore. `deepter.py` now execs `build/native/deepterminal-qt`;
+  `--legacy` still starts the Python window.
+- **C++ terminal widget** — paints the native screen cells directly with
+  QPainter: themes, truecolour SGR, bold/italic/underline/strike, cursor and
+  blink, selection, search highlights, IME pre-edit, mouse reporting, links,
+  scrollback, paste guard, zoom and auto font. Input keys are encoded to the
+  same byte sequences as before.
+- **DTinfo refresh** — reports `DeepTerminal 6.0.0 — native Qt6 / C++
+  terminal`, the Qt version, the C++ core version, PowerShell/Bash versions
+  and the kernel, with the inline half-block icon art retained.
+- **C++ codeout** — the invisible shell marker starts the fake boot log in
+  the Qt widget; `codeout [time] [speed]`, `stop`, `help` and Ctrl+C work
+  without a second Python process.
+- **Python profile helper** — `deepterminal/profilehelper.py` emits the tab's
+  `argv`, prompt setup and echo flag as JSON, reusing the existing prompt
+  designer, DTinfo/codeout shell functions and shell resolution. On failure
+  the Qt app falls back to a plain shell.
+- **Tabs/splits/session** — activity dots, broadcast input, rename/middle-click
+  close, split orientation nesting, and `session.json` restore are implemented
+  in C++ with the same settings keys as the Python UI.
+- **Build/test** — `build.sh` now builds core + Qt6 app and runs CTest:
+  native-core plus a headless `qt-frontend` test covering startup, output,
+  `stty size`, resize, alternate screen, DTinfo, codeout, search, selection,
+  clipboard, tabs, splits, settings and session restore.
+- **Version 6.0.0** — Python `APP_VERSION`, `DT_CORE_VERSION`, CMake project,
+  `--version`, About and DTinfo all agree.
+
+Known boundary: the advanced prompt colour editor remains in the legacy
+Python settings for now; Qt6 Settings covers preset/symbol/custom format/
+user@host/powerline mode.
 
 ## 5.0.x
 

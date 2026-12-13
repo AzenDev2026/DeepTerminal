@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define DT_CORE_VERSION "5.0.0"
+#define DT_CORE_VERSION "6.0.0"
 #define DT_CELL_DATA_SIZE 8
 
 typedef struct DtScreen DtScreen;

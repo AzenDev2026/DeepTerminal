@@ -76,7 +76,7 @@ def about_lines() -> list[str]:
     """The info column shown next to the icon art."""
     python_row, pyqt_row = _versions_line()
     return [
-        f"{APP_NAME} {APP_VERSION} — a native Qt terminal",
+        f"{APP_NAME} {APP_VERSION} — a native Qt6 / C++ terminal",
         "for PowerShell 7, Bash and any shell",
         "",
         "  PowerShell Core  " + _pwsh_version(),

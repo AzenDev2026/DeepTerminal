@@ -68,9 +68,9 @@ def test_native_core() -> None:
     from deepterminal import native
     from deepterminal.config import APP_VERSION
 
-    check("version is 5.0.0", APP_VERSION == "5.0.0", APP_VERSION)
+    check("version is 6.0.0", APP_VERSION == "6.0.0", APP_VERSION)
     info = native.build_info()
-    check("native C++ core is loaded", "C++" in info and "5.0.0" in info, info)
+    check("native C++ core is loaded", "C++" in info and "6.0.0" in info, info)
 
 
 def test_emulator() -> None:
